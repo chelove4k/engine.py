@@ -17,7 +17,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from audio import AudioManager, ScriptAudio
+from audio import (
+    AudioManager,
+    ScriptAudio,
+    SoundSource,
+    _resolve,
+)
 from net.engine_world import EngineWorld
 from net.script_api import ScriptNet
 from scripter_runner import scripter_runner as Runner
@@ -195,6 +200,49 @@ class ScriptAudioTests(unittest.TestCase):
                 "speed": 1.0,
             },
         )])
+
+    def test_positional_play_includes_source_in_payload(self):
+        audio, sent = self.make_audio()
+        self.assertTrue(audio.play(
+            "shot",
+            volume=0.8,
+            source=(10.0, 20.0),
+            min_distance=5.0,
+            max_distance=100.0,
+            rolloff=2.0,
+        ))
+        name, payload = sent[0]
+        self.assertEqual(name, "audio.play")
+        self.assertTrue(payload["spatial"])
+        self.assertEqual(payload["source"], {
+            "x": 10.0,
+            "y": 20.0,
+            "min_distance": 5.0,
+            "max_distance": 100.0,
+            "rolloff": 2.0,
+        })
+
+    def test_explicit_non_spatial_drops_source(self):
+        audio, sent = self.make_audio()
+        audio.play("shot", source=(1.0, 2.0), spatial=False)
+        self.assertNotIn("source", sent[0][1])
+        self.assertNotIn("spatial", sent[0][1])
+
+    def test_set_spatial_translates_to_event(self):
+        audio, sent = self.make_audio()
+        audio.set_spatial(False)
+        self.assertEqual(sent, [("audio.spatial", {"enabled": False})])
+
+    def test_play_accepts_object_with_visual_position(self):
+        audio, sent = self.make_audio()
+        obj = types.SimpleNamespace(
+            Visual=types.SimpleNamespace(
+                position=types.SimpleNamespace(x=3.0, y=4.0)
+            )
+        )
+        audio.play("hit", source=obj)
+        self.assertEqual(sent[0][1]["source"]["x"], 3.0)
+        self.assertEqual(sent[0][1]["source"]["y"], 4.0)
 
     def test_music_stop_and_volume_translate_to_events(self):
         audio, sent = self.make_audio()
@@ -956,6 +1004,93 @@ class PlayerLifecyclePipelineTests(unittest.TestCase):
             self.assertEqual(runner.net.bindings[21], 1)
 
 
+class SoundSourceTests(unittest.TestCase):
+    def test_gain_falls_between_distances(self):
+        source = SoundSource(100.0, 0.0, min_distance=50.0, max_distance=250.0)
+        self.assertAlmostEqual(source.gain_to((100.0, 0.0)), 1.0)
+        self.assertAlmostEqual(source.gain_to((150.0, 0.0)), 1.0)
+        self.assertAlmostEqual(source.gain_to((200.0, 0.0)), 0.75)
+        self.assertAlmostEqual(source.gain_to((300.0, 0.0)), 0.25)
+        self.assertEqual(source.gain_to((350.0, 0.0)), 0.0)
+
+    def test_rolloff_makes_falloff_faster(self):
+        soft = SoundSource(0.0, 0.0, max_distance=100.0, rolloff=1.0)
+        steep = SoundSource(0.0, 0.0, max_distance=100.0, rolloff=2.0)
+        self.assertGreater(
+            soft.gain_to((50.0, 0.0)), steep.gain_to((50.0, 0.0))
+        )
+        self.assertAlmostEqual(steep.gain_to((50.0, 0.0)), 0.25)
+
+    def test_zero_rolloff_disables_attenuation(self):
+        source = SoundSource(0.0, 0.0, max_distance=100.0, rolloff=0.0)
+        self.assertEqual(source.gain_to((99.0, 0.0)), 1.0)
+        self.assertEqual(source.gain_to((200.0, 0.0)), 0.0)
+
+    def test_pan_follows_direction_to_source(self):
+        source = SoundSource(100.0, 0.0)
+        self.assertAlmostEqual(source.pan_to((150.0, 0.0)), -1.0)
+        self.assertAlmostEqual(source.pan_to((50.0, 0.0)), 1.0)
+        self.assertEqual(source.pan_to((100.0, 0.0)), 0.0)
+        self.assertEqual(source.pan_to((100.0, 50.0)), 0.0)
+        self.assertAlmostEqual(
+            source.pan_to((0.0, 100.0)), 2 ** -0.5, places=5
+        )
+
+    def test_payload_roundtrip_and_overrides(self):
+        source = SoundSource(
+            1.0, 2.0, min_distance=3.0, max_distance=4.0, rolloff=5.0
+        )
+        restored = SoundSource.from_value(source.to_payload())
+        self.assertEqual(
+            (
+                restored.x,
+                restored.y,
+                restored.min_distance,
+                restored.max_distance,
+                restored.rolloff,
+            ),
+            (1.0, 2.0, 3.0, 4.0, 5.0),
+        )
+        overridden = SoundSource.from_value(
+            source.to_payload(), max_distance=50.0
+        )
+        self.assertEqual(overridden.max_distance, 50.0)
+        self.assertEqual(overridden.min_distance, 3.0)
+
+    def test_invalid_values_are_safe(self):
+        self.assertIsNone(SoundSource.from_value(None))
+        self.assertIsNone(SoundSource.from_value(object()))
+        source = SoundSource(0.0, 0.0, min_distance=100.0, max_distance=10.0)
+        self.assertEqual(source.max_distance, 100.0)
+
+
+class AudioPathResolutionTests(unittest.TestCase):
+    def test_logical_name_finds_packaged_sound(self):
+        from pathlib import Path
+
+        for name in ("shot", "shot.wav", "hit"):
+            path = Path(_resolve(name))
+            self.assertTrue(path.is_file(), path)
+            self.assertEqual(path.parent.name, "sounds")
+
+    def test_explicit_path_is_kept(self):
+        from pathlib import Path
+
+        target = (
+            Path(__file__).resolve().parents[1]
+            / "access"
+            / "resources"
+            / "sounds"
+            / "shot.wav"
+        )
+        self.assertEqual(Path(_resolve(str(target))), target.resolve())
+
+    def test_missing_sound_does_not_raise(self):
+        from pathlib import Path
+
+        self.assertFalse(Path(_resolve("definitely_missing")).is_file())
+
+
 class _FakeSound:
     def __init__(self):
         self.plays = []
@@ -1032,6 +1167,63 @@ class AudioManagerTests(unittest.TestCase):
         self.assertEqual(manager.volume, 0.25)
         self.assertTrue(sound.volumes)
 
+    def test_spatial_play_attenuates_by_listener_distance(self):
+        manager, sound = self.make_manager()
+        manager.set_listener((0.0, 0.0))
+        player = manager.play(
+            "hit.wav", volume=1.0, source=(300.0, 0.0), spatial=True
+        )
+        self.assertIsNotNone(player)
+        # max_distance по умолчанию 512: (512 - 300) / 512.
+        self.assertAlmostEqual(
+            sound.plays[0][0]["volume"], (512.0 - 300.0) / 512.0, places=5
+        )
+        self.assertAlmostEqual(sound.plays[0][0]["pan"], 1.0)
+
+    def test_moving_listener_updates_spatial_volume(self):
+        manager, sound = self.make_manager()
+        manager.set_listener((0.0, 0.0))
+        manager.play(
+            "hit.wav", volume=1.0, source=(300.0, 0.0), spatial=True
+        )
+        sound.volumes.clear()
+        manager.set_listener((300.0, 0.0))
+        self.assertTrue(sound.volumes)
+        self.assertAlmostEqual(sound.volumes[-1][0], 1.0, places=5)
+
+    def test_far_source_is_not_played(self):
+        manager, sound = self.make_manager()
+        manager.set_listener((0.0, 0.0))
+        self.assertIsNone(manager.play(
+            "hit.wav",
+            source=SoundSource(1000.0, 0.0, max_distance=100.0),
+            spatial=True,
+        ))
+        self.assertEqual(sound.plays, [])
+
+    def test_spatial_can_be_disabled(self):
+        manager, sound = self.make_manager()
+        manager.set_listener((0.0, 0.0))
+        manager.set_spatial(False)
+        manager.play(
+            "hit.wav", volume=0.5, source=(300.0, 0.0), spatial=True
+        )
+        self.assertAlmostEqual(sound.plays[0][0]["volume"], 0.5)
+        self.assertFalse(manager.spatial_enabled)
+        manager.set_spatial(True)
+        self.assertTrue(manager.spatial_enabled)
+
+    def test_stop_removes_spatial_voice(self):
+        manager, sound = self.make_manager()
+        manager.play("hit.wav", source=(100.0, 0.0), spatial=True)
+        sound.volumes.clear()
+        manager.set_listener((50.0, 0.0))
+        self.assertTrue(sound.volumes)
+        sound.volumes.clear()
+        manager.stop("hit.wav")
+        manager.set_listener((10.0, 0.0))
+        self.assertEqual(sound.volumes, [])
+
 
 class DemoSoundAssetTests(unittest.TestCase):
     """Демо-скрипты ссылаются на существующие корректные WAV-файлы."""
@@ -1084,6 +1276,12 @@ class RenderEngineEventTests(unittest.TestCase):
         def set_volume(self, volume):
             self.calls.append(("volume", volume))
 
+        def set_spatial(self, enabled=True):
+            self.calls.append(("spatial", enabled))
+
+        def set_listener(self, position=None, y=None):
+            self.calls.append(("listener", position, y))
+
     class FakeRenderer:
         _apply_engine_event = None
         _apply_net_events = None
@@ -1103,6 +1301,9 @@ class RenderEngineEventTests(unittest.TestCase):
         self.FakeRenderer._apply_engine_event = render.Game._apply_engine_event
         self.FakeRenderer._apply_net_events = render.Game._apply_net_events
         self.FakeRenderer._reload_local_scene = render.Game._reload_local_scene
+        self.FakeRenderer._update_audio_listener = (
+            render.Game._update_audio_listener
+        )
 
     def test_audio_events_reach_audio_manager(self):
         obj = self.FakeRenderer()
@@ -1125,6 +1326,38 @@ class RenderEngineEventTests(unittest.TestCase):
             ("stop_all",),
             ("volume", 0.3),
         ])
+
+    def test_positional_audio_event_passes_source(self):
+        obj = self.FakeRenderer()
+        obj._apply_engine_event("audio.play", {
+            "path": "shot",
+            "spatial": True,
+            "source": {
+                "x": 1.0,
+                "y": 2.0,
+                "min_distance": 0.0,
+                "max_distance": 100.0,
+                "rolloff": 1.0,
+            },
+        })
+        kind, path, kwargs = obj.audio.calls[0]
+        self.assertEqual(kind, "play")
+        self.assertEqual(path, "shot")
+        self.assertTrue(kwargs["spatial"])
+        self.assertEqual(kwargs["source"]["x"], 1.0)
+
+    def test_spatial_toggle_event_reaches_audio_manager(self):
+        obj = self.FakeRenderer()
+        obj._apply_engine_event("audio.spatial", {"enabled": False})
+        self.assertEqual(obj.audio.calls, [("spatial", False)])
+
+    def test_listener_follows_camera(self):
+        obj = self.FakeRenderer()
+        obj.camera = types.SimpleNamespace(position=(4.0, 5.0))
+        obj._update_audio_listener()
+        self.assertEqual(
+            obj.audio.calls, [("listener", (4.0, 5.0), None)]
+        )
 
     def test_events_without_path_are_ignored(self):
         obj = self.FakeRenderer()

@@ -1624,7 +1624,12 @@ class ServerIntegrationTests(_ServerTestBase):
         _wait_for(lambda: not client.pump(0.01), description="клиент отключён")
         self.assertIsNotNone(client.rejected)
         self.assertEqual(client.rejected[1], "test kick")
-        self.assertNotIn(welcome.client_id, self.server.by_id)
+        # Сокет закрывается отложенно: клиент видит BYE раньше, чем сервер
+        # убирает сессию из таблицы.
+        _wait_for(
+            lambda: welcome.client_id not in self.server.by_id,
+            description="сервер удалил сессию",
+        )
         self.assertTrue(client.connected is False)
 
     def test_wrong_scene_hash_rejected(self):

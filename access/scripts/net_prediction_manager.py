@@ -39,13 +39,21 @@ class net_prediction_manager(script):
 
         self._last_shot[client_id] = now
         self._serial += 1
+        data = projectile_data(
+            client_id, self._serial, x, y, rotation
+        )
         try:
-            self.Net.spawn_for(
-                client_id,
-                projectile_data(client_id, self._serial, x, y, rotation),
-            )
+            self.Net.spawn_for(client_id, data)
         except Exception as error:
             print(f"[prediction-demo] spawn_for упал: {error}")
             return
-        # Серверный звук уходит всем клиентам одним EVENT-сообщением.
-        self.Audio.play(SHOT_SOUND, volume=0.7)
+        # Источник — дуло снаряда: серверный звук уходит всем клиентам одним
+        # EVENT-сообщением, а затухание каждый считает от своей камеры.
+        muzzle_x, muzzle_y = data["visual"]["position"]
+        self.Audio.play(
+            SHOT_SOUND,
+            volume=0.8,
+            source={"x": muzzle_x, "y": muzzle_y},
+            min_distance=48.0,
+            max_distance=520.0,
+        )

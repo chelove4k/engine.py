@@ -91,5 +91,13 @@ class net_prediction_player(script):
         except Exception as error:
             print(f"[prediction-demo] не создать снаряд: {error}")
             return
-        # В одиночной игре сервера нет: звук играет локальный рендерер.
-        self.Audio.play(SHOT_SOUND, volume=0.7)
+        # В одиночной игре сервера нет: звук играет локальный рендерер,
+        # источник — дуло снаряда, слушатель — камера игрока.
+        muzzle_x, muzzle_y = data["visual"]["position"]
+        self.Audio.play(
+            SHOT_SOUND,
+            volume=0.8,
+            source={"x": muzzle_x, "y": muzzle_y},
+            min_distance=48.0,
+            max_distance=520.0,
+        )

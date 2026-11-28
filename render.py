@@ -1053,6 +1053,22 @@ class Game(arcade.Window):
                         position = (position[0] + dx, position[1] + dy)
                 self.camera.position = position
 
+    def _update_audio_listener(self):
+        """Синхронизирует слушателя звука с камерой текущего клиента."""
+
+        audio = getattr(self, "audio", None)
+        if audio is None:
+            return
+        camera = getattr(self, "camera", None)
+        if camera is None:
+            return
+        try:
+            position = camera.position
+        except Exception:
+            return
+        if position is not None:
+            audio.set_listener(position)
+
     def _get_collider_polygon(self, data):
         return validate_convex_polygon(data)
 
@@ -1632,6 +1648,7 @@ class Game(arcade.Window):
         self._interpolate_sprite_positions(render_tick)
         self._apply_net_rotation_offsets()
         self._track_camera_target(render_tick)
+        self._update_audio_listener()
 
         self.camera.use()
         self.renders.draw()
@@ -1936,13 +1953,18 @@ class Game(arcade.Window):
             path = payload.get("path")
             if not path or audio is None:
                 return
-            audio.play(
-                path,
-                volume=_event_float(payload.get("volume"), 1.0),
-                pan=_event_float(payload.get("pan"), 0.0),
-                loop=bool(payload.get("loop", False)),
-                speed=_event_float(payload.get("speed"), 1.0),
-            )
+            kwargs = {
+                "volume": _event_float(payload.get("volume"), 1.0),
+                "pan": _event_float(payload.get("pan"), 0.0),
+                "loop": bool(payload.get("loop", False)),
+                "speed": _event_float(payload.get("speed"), 1.0),
+            }
+            if payload.get("spatial"):
+                # Источник пришёл с сервера; затухание и панораму каждый
+                # клиент считает сам относительно своей камеры.
+                kwargs["source"] = payload.get("source")
+                kwargs["spatial"] = True
+            audio.play(path, **kwargs)
         elif name == "audio.music":
             path = payload.get("path")
             if not path or audio is None:
@@ -1965,6 +1987,9 @@ class Game(arcade.Window):
         elif name == "audio.volume":
             if audio is not None:
                 audio.set_volume(_event_float(payload.get("volume"), 1.0))
+        elif name == "audio.spatial":
+            if audio is not None:
+                audio.set_spatial(bool(payload.get("enabled", True)))
         elif name == "engine.scene":
             if not payload.get("ok", True):
                 self.print(

@@ -567,33 +567,62 @@ def on_event(self, name, payload):
 `self.Audio` — прокси, который превращает вызов в событие `audio.*`. На
 сервере звук уходит клиентам, на клиенте и в одиночной игре проигрывается
 локально. Пути считаются от каталога проекта; поддерживаются форматы,
-которые умеет Arcade (`.wav`, `.ogg`, `.mp3` и т.д.).
+которые умеет Arcade (`.wav`, `.ogg`, `.mp3`, `.flac` и т.д.). Можно указать
+полный путь, имя файла или логическое имя без расширения — `"shot"` найдётся
+в `access/resources/sounds/` (сначала `.ogg`, затем `.mp3`, `.flac`, `.wav`).
 
 ```python
 def start(self):
     self.Audio.play_music("access/resources/theme.ogg", volume=0.6)
 
 def on_trigger_enter(self, event):
-    self.Audio.play("access/resources/sounds/hit.wav", volume=0.9)
+    self.Audio.play("hit", volume=0.9)
 
 def on_client_command(self, event):
     if event.name == "shoot":
-        self.Audio.play("access/resources/sounds/shot.wav", pan=-0.5)
+        # Источник — дуло; затухание считает каждый клиент от своей камеры.
+        self.Audio.play(
+            "shot",
+            source={"x": 120.0, "y": 40.0},
+            min_distance=48.0,
+            max_distance=520.0,
+        )
 ```
 
 В комплекте есть готовые эффекты `access/resources/sounds/shot.wav` и
 `hit.wav`; их можно заменить своими файлами или пересоздать командой
-`python tools/gen_sounds.py --force`.
+`python tools/gen_sounds.py --force`. Синтетические WAV — необязательная
+заглушка: код не зависит от имени файла или формата.
 
 | API | Описание |
 | --- | --- |
-| `self.Audio.play(path, volume=1.0, pan=0.0, loop=False, speed=1.0)` | Короткий звук. |
+| `self.Audio.play(path, volume=1.0, pan=0.0, loop=False, speed=1.0, source=None, position=None, spatial=None, min_distance=None, max_distance=None, rolloff=None)` | Короткий звук; `source`/`position` делают его позиционным. |
 | `self.Audio.play_music(path, volume=1.0, loop=True)` | Музыка; предыдущая останавливается. |
 | `self.Audio.music(...)` | Псевдоним `play_music`. |
 | `self.Audio.stop(path=None)` | Остановить звук по пути или все эффекты. |
 | `self.Audio.stop_music()` | Остановить музыку. |
 | `self.Audio.stop_all()` | Остановить всё. |
 | `self.Audio.set_volume(volume)` | Мастер-громкость `0.0..1.0`. |
+| `self.Audio.set_spatial(enabled)` | Включить/выключить затухание на этом клиенте. |
+
+### Источник звука
+
+`source` — это `SoundSource`, `Vector2`, пара `(x, y)` или объект с
+`Visual.position` (например, `self.GameObject`). `position` — короткий
+синоним для координат. Параметры затухания:
+
+- `min_distance` — радиус полной громкости (по умолчанию `0`);
+- `max_distance` — расстояние полной тишины (по умолчанию `512`);
+- `rolloff` — степень кривой: `1.0` линейно, `2.0` быстрее, `0.0` без
+  затухания.
+
+Панорама вычисляется по направлению на источник. Слушатель — камера
+клиента: она обновляется каждый кадр, поэтому движущийся игрок слышит
+приближение и удаление. Громкость уже играющего голоса пересчитывается при
+движении слушателя; панорама фиксируется в момент запуска (Arcade не умеет
+менять её у активного плеера). В мультиплеере источник уезжает в событии
+целиком, а затухание каждый клиент считает сам — один broadcast звучит
+по-разному для разных игроков, и это правильно.
 
 Громкость и панорама ограничиваются допустимым диапазоном. Если файл не
 найден или формат не поддерживается, рендерер пишет ошибку один раз и

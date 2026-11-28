@@ -55,6 +55,12 @@ class net_prediction_projectile(script):
             # Сервер рассылает звук всем; клиент-владелец не дублирует его
             # локально.  В одиночной игре сервера нет, поэтому играем сами.
             if self.Net.is_server or self.Net.is_solo:
-                self.Audio.play(HIT_SOUND, volume=0.55)
+                self.Audio.play(
+                    HIT_SOUND,
+                    volume=0.6,
+                    source=self.GameObject,
+                    min_distance=32.0,
+                    max_distance=420.0,
+                )
             self._done = True
             self.GameObject.remove()
