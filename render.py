@@ -18,7 +18,8 @@ import pyglet
 
 import console
 import stream
-from collision import transform_polygon, validate_convex_polygon
+from audio import AudioManager
+from collision import polygon_bounds, transform_polygon, validate_convex_polygon
 from config import (
     DIRTY_RING_CAPACITY,
     ENGINE_STATE_SEGMENT_BYTES,
@@ -64,6 +65,13 @@ def _is_no_sprite(path):
     )
 
 
+def _event_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class Game(arcade.Window):
     POSITION_INTERPOLATION_DELAY = CONFIG_POSITION_INTERPOLATION_DELAY
     POSITION_HISTORY_SIZE = CONFIG_POSITION_HISTORY_SIZE
@@ -73,6 +81,8 @@ class Game(arcade.Window):
     INTERPOLATION_IDLE_TICKS = max(
         1, int(round(ACTIVE_SNAPSHOT_WINDOW / SIMULATION_TICK))
     )
+    # Повторные коррекции одного объекта не должны заливать консоль.
+    CORRECTION_LOG_PERIOD = 0.5
     PROJECT_DIR = Path(__file__).resolve().parent
 
     def print(self, *args):
@@ -155,6 +165,9 @@ class Game(arcade.Window):
         self._waiting_updates = {}
         self._textures = {}
         self._failed_textures = set()
+        # Звук живёт только в процессе рендера: скрипты отправляют события,
+        # а менеджер здесь лениво подгружает arcade и проигрывает их.
+        self.audio = AudioManager()
         self._fallback_texture = arcade.make_soft_square_texture(
             64, (255, 0, 255, 255), center_alpha=255, outer_alpha=255
         )
@@ -162,6 +175,8 @@ class Game(arcade.Window):
             "__engine_no_sprite__", (1, 1)
         )
         self._colliders_by_render_id = {}
+        self._trigger_zones_by_render_id = {}
+        self._trigger_labels_by_render_id = {}
         self._info_text_by_render_id = {}
         self._info_static_cache = {}
         self._camera_target_id = -1
@@ -173,6 +188,9 @@ class Game(arcade.Window):
         # подтверждает их и отправляет ввод с заявками на проверку.
         self.net_client = net_client
         self._net_owner_render_id = int(net_owner_render_id or 0)
+        # Динамические объекты ``spawn_for`` с ``prediction=owner``: клиент
+        # симулирует их локально и защищает от снапшотов, как owner-слот.
+        self._net_predicted_ids = set()
         self._net_authoritative_ids = set()
         self._net_pending_render_state = {}
         self._net_applied_tick = 0
@@ -190,14 +208,20 @@ class Game(arcade.Window):
         self._net_disconnect_reported = False
         self._net_sprite_paths = {}
         self._net_last_sample_tick = 0
+        # Последний тик, на котором удалённый объект действительно сдвинулся.
+        # История обновляется и «неподвижными» отсчётами, поэтому для перевода
+        # спрайта в статику нельзя опираться на её свежесть.
+        self._net_last_motion_tick = {}
         # Снапшоты приходят реже тиков симуляции.  Короткая задержка
         # интерполяции упиралась в новейший отсчёт и давала рывок раз в
         # снапшот; для авторитетных объектов держим буфер размером больше
         # интервала снапшотов и ограниченную экстраполяцию на потерю пакета.
         self._net_interp_delay_ticks = 0.0
         self._net_extrapolation_ticks = 0.0
+        self._net_correction_snap_distance = 0.0
         if net_client is not None:
             from net.config import (
+                CORRECTION_SNAP_DISTANCE,
                 INTERP_DELAY_TICKS,
                 SNAPSHOT_INTERVAL_TICKS,
             )
@@ -217,6 +241,9 @@ class Game(arcade.Window):
             )
             self._net_extrapolation_ticks = float(
                 max(1, SNAPSHOT_INTERVAL_TICKS)
+            )
+            self._net_correction_snap_distance = float(
+                CORRECTION_SNAP_DISTANCE
             )
             self._net_corrections = CorrectionBuffer()
         else:
@@ -714,8 +741,39 @@ class Game(arcade.Window):
                 case 'remove':
                     self._remove_sprite(data)
 
+                case 'trigger_add':
+                    self._apply_trigger_zone(data)
+
+                case 'trigger_remove':
+                    self._remove_trigger_zone(data.get('render_id'))
+
+                case 'net_spawn_failed':
+                    predicted = getattr(self, "_net_predicted_ids", None)
+                    if predicted is not None:
+                        try:
+                            predicted.discard(int(data.get('render_id')))
+                        except (TypeError, ValueError):
+                            pass
+
                 case 'clear':
                     self._clear(data)
+
+                case 'engine_event':
+                    self._apply_engine_event(
+                        data.get('name', ''), data.get('payload') or {}
+                    )
+
+                case 'client_command':
+                    client = getattr(self, 'net_client', None)
+                    if client is not None:
+                        try:
+                            client.send_command(
+                                data.get('name', ''),
+                                data.get('payload'),
+                            )
+                        except Exception:
+                            self.print("Ошибка отправки команды серверу")
+                            traceback.print_exc()
 
         # Проверяем только активные спрайты; сканирование всей ёмкости кэша
         # каждый кадр дорого.  Со счётчиками полос активные id хранятся заранее
@@ -906,6 +964,7 @@ class Game(arcade.Window):
         authoritative = getattr(self, "_net_authoritative_ids", None)
         net_delay = getattr(self, "_net_interp_delay_ticks", 0.0)
         net_extrapolation = getattr(self, "_net_extrapolation_ticks", 0.0)
+        last_motion_ticks = getattr(self, "_net_last_motion_tick", None)
         idle_ticks = self.INTERPOLATION_IDLE_TICKS
         stale = None
         for render_id in moving:
@@ -922,9 +981,16 @@ class Game(arcade.Window):
             # буфер больше интервала снапшотов и небольшая экстраполяция.
             target_tick = render_tick
             extrapolate = 0.0
+            # Для статики важна не свежесть последнего отсчёта, а момент, когда
+            # объект последний раз реально сдвинулся.
+            last_activity_tick = history[-1][0]
             if authoritative and render_id in authoritative:
                 target_tick -= net_delay
                 extrapolate = net_extrapolation
+                if last_motion_ticks is not None:
+                    last_activity_tick = last_motion_ticks.get(
+                        render_id, last_activity_tick
+                    )
 
             sprite = sprites.get(render_id)
             if sprite is not None:
@@ -942,7 +1008,7 @@ class Game(arcade.Window):
                     # текущий центр каждого движущегося спрайта при запросе.
                     sprite.position = position
 
-            if history[-1][0] < target_tick - idle_ticks:
+            if last_activity_tick < target_tick - idle_ticks:
                 if stale is None:
                     stale = []
                 stale.append(render_id)
@@ -976,6 +1042,15 @@ class Game(arcade.Window):
         if self._camera_target_id >= 0:
             position = self._position_at_tick(self._camera_target_id, render_tick)
             if position is not None:
+                # Камера за своим объектом должна ехать вместе с ним: после
+                # принятой коррекции спрайт плавно уходит на новую базу, и
+                # камера без того же смещения дала бы рывок кадра.
+                corrections = getattr(self, "_net_corrections", None)
+                owner_id = getattr(self, "_net_owner_render_id", 0)
+                if corrections is not None and self._camera_target_id == owner_id:
+                    dx, dy, _drot = corrections.sample(self._camera_target_id)
+                    if dx or dy:
+                        position = (position[0] + dx, position[1] + dy)
                 self.camera.position = position
 
     def _get_collider_polygon(self, data):
@@ -999,6 +1074,92 @@ class Game(arcade.Window):
                 arcade.draw_polygon_outline(
                     world_polygon, settings["color"], line_width=settings["width"]
                 )
+
+    def _apply_trigger_zone(self, data):
+        """Запоминает триггер-зону, присланную Stream, для оверлея."""
+
+        render_id = data.get("render_id")
+        points = data.get("points")
+        if render_id is None or not points:
+            self._remove_trigger_zone(render_id)
+            return
+        render_id = int(render_id)
+        try:
+            normalized = validate_convex_polygon(points)
+        except (TypeError, ValueError) as error:
+            self.print(
+                f"Некорректная триггер-зона render_id {render_id}: {error}"
+            )
+            return
+        zones = getattr(self, "_trigger_zones_by_render_id", None)
+        if zones is None:
+            zones = {}
+            self._trigger_zones_by_render_id = zones
+        zones[render_id] = {
+            "points": normalized,
+            "bounds": polygon_bounds(normalized),
+            "name": str(data.get("name") or ""),
+            "class": str(data.get("class") or ""),
+            "type": str(data.get("type") or "trigger_object"),
+            "activates": dict(data.get("activates") or {}),
+        }
+        labels = getattr(self, "_trigger_labels_by_render_id", None)
+        if labels is not None:
+            labels.pop(render_id, None)
+
+    def _remove_trigger_zone(self, render_id):
+        if render_id is None:
+            return
+        render_id = int(render_id)
+        zones = getattr(self, "_trigger_zones_by_render_id", None)
+        if zones is not None:
+            zones.pop(render_id, None)
+        labels = getattr(self, "_trigger_labels_by_render_id", None)
+        if labels is not None:
+            labels.pop(render_id, None)
+
+    def _draw_trigger_overlay(self):
+        """Рисует контуры триггер-зон поверх мира.
+
+        Зоны не имеют спрайта, поэтому рисуются отдельно от ``renders``.
+        Контур берётся из уже готовых мировых вершин, а имя зоны кэшируется
+        как ``arcade.Text``, чтобы не создавать текст каждый кадр.
+        """
+
+        settings = self.overlay_settings.get("trigger")
+        if settings is None or not settings["enabled"]:
+            return
+        zones = getattr(self, "_trigger_zones_by_render_id", None)
+        if not zones:
+            return
+        labels = getattr(self, "_trigger_labels_by_render_id", None)
+        if labels is None:
+            labels = {}
+            self._trigger_labels_by_render_id = labels
+        color = settings["color"]
+        width = settings["width"]
+        for render_id, zone in zones.items():
+            points = zone["points"]
+            if not points:
+                continue
+            arcade.draw_polygon_outline(points, color, line_width=width)
+            name = zone["name"]
+            if not name:
+                continue
+            label = labels.get(render_id)
+            if label is None or label.text != name:
+                min_x, max_x, _min_y, max_y = zone["bounds"]
+                label = arcade.Text(
+                    name,
+                    (min_x + max_x) * 0.5,
+                    max_y + 4,
+                    color=color,
+                    font_size=10,
+                    anchor_x="center",
+                    anchor_y="bottom",
+                )
+                labels[render_id] = label
+            label.draw()
 
     def _info_static_for(self, render_id, now=None):
         """Возвращает статическую идентичность и скрипты из команды add."""
@@ -1128,12 +1289,26 @@ class Game(arcade.Window):
         self._scripted_render_ids.clear()
         self._waiting_updates.clear()
         self._colliders_by_render_id.clear()
+        trigger_zones = getattr(self, "_trigger_zones_by_render_id", None)
+        if trigger_zones is not None:
+            trigger_zones.clear()
+        trigger_labels = getattr(self, "_trigger_labels_by_render_id", None)
+        if trigger_labels is not None:
+            trigger_labels.clear()
         self._info_text_by_render_id.clear()
         self._info_static_cache.clear()
         self._failed_textures.clear()
+        audio = getattr(self, "audio", None)
+        if audio is not None:
+            # Сцена сменилась: музыка и звуковые петли прошлой сцены не
+            # должны пережить её очистку.
+            audio.stop_all()
         authoritative = getattr(self, "_net_authoritative_ids", None)
         if authoritative is not None:
             authoritative.clear()
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted is not None:
+            predicted.clear()
         pending_net = getattr(self, "_net_pending_render_state", None)
         if pending_net is not None:
             pending_net.clear()
@@ -1194,8 +1369,10 @@ class Game(arcade.Window):
             'layer':    float(data.get('layer', 0.0)),
         }
 
-        if network_state is not None and render_id != getattr(
-            self, "_net_owner_render_id", 0
+        if (
+            network_state is not None
+            and render_id != getattr(self, "_net_owner_render_id", 0)
+            and render_id not in getattr(self, "_net_predicted_ids", ())
         ):
             self._net_authoritative_ids.add(render_id)
             self._net_sprite_paths[render_id] = network_state.sprite
@@ -1277,6 +1454,7 @@ class Game(arcade.Window):
         self._scripted_render_ids.discard(render_id)
         self._waiting_updates.pop(render_id, None)
         self._colliders_by_render_id.pop(render_id, None)
+        self._remove_trigger_zone(render_id)
         self._info_text_by_render_id.pop(render_id, None)
         authoritative = getattr(self, "_net_authoritative_ids", None)
         if authoritative is not None:
@@ -1287,6 +1465,9 @@ class Game(arcade.Window):
         paths = getattr(self, "_net_sprite_paths", None)
         if paths is not None:
             paths.pop(render_id, None)
+        motion_ticks = getattr(self, "_net_last_motion_tick", None)
+        if motion_ticks is not None:
+            motion_ticks.pop(render_id, None)
 
     def _apply_update(self, id, sprite, object_data):
         world_data = self._world_data_by_render_id.get(id)
@@ -1455,6 +1636,7 @@ class Game(arcade.Window):
         self.camera.use()
         self.renders.draw()
         self._draw_collision_overlay(render_tick)
+        self._draw_trigger_overlay()
 
         self.gui_camera.use()
         self._draw_info_categories(render_tick)
@@ -1489,10 +1671,20 @@ class Game(arcade.Window):
         if not client.connected:
             if not self._net_disconnect_reported:
                 self._net_disconnect_reported = True
-                self.print("соединение с сервером потеряно")
+                rejected = getattr(client, "rejected", None)
+                reason = str(rejected[1] or "") if rejected else ""
+                if reason:
+                    self.print(f"сервер отключил клиента: {reason}")
+                else:
+                    self.print("соединение с сервером потеряно")
             self.net_text.text = "NET: disconnected"
             return
 
+        if self._apply_net_scene_changes():
+            # Сообщения пришли одним пакетом: всё, что было до SCENE, уже
+            # относится к выброшенному миру.
+            client.drain_events()
+        self._apply_net_events()
         self._apply_net_snapshots()
         self._apply_net_corrections()
         self._update_net_status_text(client)
@@ -1545,20 +1737,21 @@ class Game(arcade.Window):
 
         keys = tuple(self._net_pressed_keys)
         mouse_x, mouse_y = self._net_mouse_world
-        claims = ()
-        owner_id = self._net_owner_render_id
-        if owner_id:
-            world = self._world_data_by_render_id.get(owner_id)
-            if world is not None:
-                x, y = world['position']
-                rotation = world['rotation']
-                claims = ((
-                    owner_id,
-                    float(x),
-                    float(y),
-                    float(rotation),
-                    state_crc(x, y, rotation),
-                ),)
+        claims = []
+        for render_id in self._net_claimed_ids():
+            world = self._world_data_by_render_id.get(render_id)
+            if world is None:
+                continue
+            x, y = world['position']
+            rotation = world['rotation']
+            claims.append((
+                render_id,
+                float(x),
+                float(y),
+                float(rotation),
+                state_crc(x, y, rotation),
+            ))
+        claims = tuple(claims)
         clicks = self._net_pending_clicks
         self._net_pending_clicks = []
         frame = make_input_frame(
@@ -1577,27 +1770,343 @@ class Game(arcade.Window):
         corrections = getattr(self, "_net_corrections", None)
         if corrections is None:
             return
-        owner_id = self._net_owner_render_id
-        if not owner_id:
+        claimed = set(self._net_claimed_ids())
+        if not claimed:
             return
         for correction in self.net_client.drain_corrections():
-            if int(correction.render_id) != owner_id:
+            render_id = int(correction.render_id)
+            if render_id not in claimed:
                 continue
-            world = self._world_data_by_render_id.get(owner_id)
+            world = self._world_data_by_render_id.get(render_id)
             if world is None:
                 continue
-            dx = float(correction.x) - world['position'][0]
-            dy = float(correction.y) - world['position'][1]
-            drot = (
-                float(correction.rotation) - world['rotation'] + 180.0
-            ) % 360.0 - 180.0
-            # Симуляцию не перезапускаем: клиент не может откатить чужие
-            # скрипты.  Визуально гасим расхождение за CORRECTION_DECAY.
-            corrections.add(owner_id, dx, dy, drot)
-            self.print(
-                f"коррекция {owner_id}: dx={dx:.3f} dy={dy:.3f} "
-                f"drot={drot:.2f}"
+            old_x, old_y = world['position']
+            old_rotation = world['rotation']
+            new_x = float(correction.x)
+            new_y = float(correction.y)
+            new_rotation = float(correction.rotation)
+            dx = new_x - old_x
+            dy = new_y - old_y
+            drot = (new_rotation - old_rotation + 180.0) % 360.0 - 180.0
+
+            # Симуляцию не перематываем: клиент не может откатить чужие
+            # скрипты.  Предсказанный объект переводим на серверную базу,
+            # чтобы расхождение не повторялось каждый кадр.
+            self._send_net_correction(render_id, correction)
+            # Рендер тоже сразу считает базой серверное состояние.  Тогда
+            # визуальная поправка — это СТАРОЕ минус НОВОЕ: спрайт остаётся
+            # на прежнем месте и плавно доезжает до новой базы.  Если
+            # прибавить сюда прежнюю разницу (новое минус старое), объект
+            # прыгнул бы мимо цели на величину коррекции.
+            self._rebase_net_base(
+                render_id, world, new_x, new_y, new_rotation
             )
+            # Слишком большую ошибку (телепорт) не сглаживаем: база уже
+            # новая, а плавный проезд через полкарты выглядел бы хуже
+            # мгновенного перехода.
+            snap = getattr(self, "_net_correction_snap_distance", 0.0)
+            if not snap or dx * dx + dy * dy <= snap * snap:
+                corrections.add(render_id, -dx, -dy, -drot)
+            self._log_net_correction(render_id, dx, dy, drot)
+
+    def _rebase_net_base(self, render_id, world, x, y, rotation):
+        """Переставляет базу рендера объекта на серверное состояние.
+
+        Историю позиций правим на месте: последний отсчёт заменяем серверным,
+        иначе в кадре между коррекцией и следующим ``fixed_update`` рендер
+        продолжил бы интерполировать от старого места и дёрнулся бы.
+        """
+
+        world['position'] = (x, y)
+        world['rotation'] = rotation
+        histories = getattr(self, '_position_history_by_render_id', None)
+        if not histories:
+            return
+        history = histories.get(render_id)
+        if not history:
+            return
+        last = history[-1]
+        tick = last[0]
+        if len(last) >= 3:
+            history[-1] = (tick, x, y)
+        else:
+            history[-1] = (tick, (x, y))
+
+    def _send_net_correction(self, render_id, correction):
+        """Передаёт предсказанному объекту истинное состояние сервера.
+
+        Клиент продолжает симуляцию с принятой позиции: ``VisualCache``
+        обновляется в клиентском ``Stream``, а ближайший ``fixed_update``
+        прочитает новую позицию.  Без этого коррекции были бы только
+        визуальными: предсказание навсегда осталось бы сдвинутым, и сервер
+        присылал бы новую ``CORRECTION`` на каждый кадр.
+        """
+
+        stream = getattr(self, "main_in_stream", None)
+        if stream is None:
+            return
+        try:
+            stream.put({
+                "command": "net_correction",
+                "render_id": int(render_id),
+                "x": float(correction.x),
+                "y": float(correction.y),
+                "rotation": float(correction.rotation),
+                "scale": float(correction.scale),
+                "alpha": float(correction.alpha),
+            })
+        except Exception as error:
+            self.print(f"не передать коррекцию {render_id}: {error}")
+
+    def _log_net_correction(self, render_id, dx, dy, drot):
+        """Печатает коррекции не чаще раза в ``CORRECTION_LOG_PERIOD``."""
+
+        now = time.monotonic()
+        log_times = getattr(self, "_net_correction_log_times", None)
+        if log_times is None:
+            log_times = self._net_correction_log_times = {}
+        last = log_times.get(render_id, 0.0)
+        if now - last < self.CORRECTION_LOG_PERIOD:
+            return
+        log_times[render_id] = now
+        self.print(
+            f"коррекция {render_id}: dx={dx:.3f} dy={dy:.3f} "
+            f"drot={drot:.2f}"
+        )
+
+    def _apply_net_scene_changes(self):
+        """Реакция на серверную смену сцены.
+
+        Сервер уже очистил мир, поэтому локальный рендер и предсказание
+        должны забыть старые ``render_id`` до прихода первого полного
+        снапшота.  Локальный Stream перечитывает ту же сцену: он исполняет
+        только локальные скрипты и предсказание собственного объекта.
+        """
+
+        client = getattr(self, "net_client", None)
+        if client is None:
+            return False
+        drain = getattr(client, "drain_scene_changes", None)
+        if drain is None:
+            return False
+        changed = False
+        for change in drain():
+            changed = True
+            # Владелец мог смениться вместе со сценой: сервер выдаёт новый
+            # owner-слот, и Stream обязан передать его скриптовым процессам.
+            self._net_owner_render_id = int(
+                getattr(change, "owner_render_id", 0) or 0
+            )
+            self._net_applied_tick = 0
+            self._net_last_input_tick = -1
+            self._net_input_accumulator = 0.0
+            self._net_pending_clicks = []
+            self._net_last_sample_tick = 0
+            corrections = getattr(self, "_net_corrections", None)
+            if corrections is not None:
+                corrections.clear()
+            self._clear({"command": "clear"})
+            self._reload_local_scene(change)
+        return changed
+
+    def _apply_net_events(self):
+        """Разбирает EVENT-сообщения сервера (звук, UI, ошибки сцены)."""
+
+        client = getattr(self, "net_client", None)
+        if client is None:
+            return
+        drain = getattr(client, "drain_events", None)
+        if drain is None:
+            return
+        for name, payload in drain():
+            try:
+                self._apply_engine_event(name, payload)
+            except Exception:
+                self.print(f"Ошибка сетевого события {name!r}")
+                traceback.print_exc()
+
+    def _apply_engine_event(self, name, payload):
+        """Общая обработка событий скриптов и сервера."""
+
+        if not isinstance(payload, dict):
+            payload = {"value": payload}
+        audio = getattr(self, "audio", None)
+
+        if name == "audio.play":
+            path = payload.get("path")
+            if not path or audio is None:
+                return
+            audio.play(
+                path,
+                volume=_event_float(payload.get("volume"), 1.0),
+                pan=_event_float(payload.get("pan"), 0.0),
+                loop=bool(payload.get("loop", False)),
+                speed=_event_float(payload.get("speed"), 1.0),
+            )
+        elif name == "audio.music":
+            path = payload.get("path")
+            if not path or audio is None:
+                return
+            audio.play_music(
+                path,
+                volume=_event_float(payload.get("volume"), 1.0),
+                loop=bool(payload.get("loop", True)),
+            )
+        elif name == "audio.stop":
+            path = payload.get("path")
+            if audio is not None:
+                audio.stop(path)
+        elif name == "audio.stop_music":
+            if audio is not None:
+                audio.stop_music()
+        elif name == "audio.stop_all":
+            if audio is not None:
+                audio.stop_all()
+        elif name == "audio.volume":
+            if audio is not None:
+                audio.set_volume(_event_float(payload.get("volume"), 1.0))
+        elif name == "engine.scene":
+            if not payload.get("ok", True):
+                self.print(
+                    f"scene: {payload.get('error') or 'неизвестная ошибка'}"
+                )
+        elif name == "engine.net_spawn":
+            # Служебный спавн предсказываемого объекта: рендерер создаёт
+            # локальную копию с серверным ``render_id`` и дальше ведёт её как
+            # owner-объект (заявки и коррекции).
+            self._apply_net_spawn(payload)
+            return
+        elif name == "engine.net_despawn":
+            self._apply_net_despawn(payload)
+            return
+
+        # Прикладные события — до скриптов: они адресованы сцене, а не
+        # рендереру.  Служебные audio.*/engine.* уже обработаны выше и в
+        # скрипты не возвращаются, иначе обработчик звука мог бы зациклиться.
+        if name.startswith("audio.") or name.startswith("engine."):
+            return
+        stream = getattr(self, "main_in_stream", None)
+        if stream is None:
+            return
+        try:
+            stream.put({
+                "command": "dispatch_event",
+                "name": name,
+                "payload": payload,
+            })
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            pass
+
+    def _apply_net_spawn(self, payload):
+        """Просит Stream создать предсказываемый объект с серверным id."""
+
+        try:
+            render_id = int(payload.get("render_id") or 0)
+        except (TypeError, ValueError):
+            return
+        object_data = payload.get("object")
+        if render_id <= 0 or not isinstance(object_data, dict):
+            return
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted is None:
+            predicted = set()
+            self._net_predicted_ids = predicted
+        predicted.add(render_id)
+        # Снапшот мог прийти раньше события и уже нарисовать объект как
+        # авторитетный.  Убираем его, чтобы локальная копия Stream заняла
+        # тот же слот без конфликта двух спрайтов.
+        authoritative = getattr(self, "_net_authoritative_ids", None)
+        was_authoritative = (
+            authoritative is not None and render_id in authoritative
+        )
+        if authoritative is not None:
+            authoritative.discard(render_id)
+        pending = getattr(self, "_net_pending_render_state", None)
+        if pending is not None:
+            pending.pop(render_id, None)
+        # Спрайт слота снимаем только если он авторитетный (пришёл снапшотом
+        # раньше события).  Локальный объект в этом слоте не трогаем: если
+        # слот действительно занят, Stream ответит ``net_spawn_failed``, и
+        # предсказание снимется без потери чужого спрайта.
+        if (
+            was_authoritative
+            and render_id in getattr(self, "_sprites_by_render_id", {})
+        ):
+            self._remove_sprite({"render_id": render_id})
+        stream = getattr(self, "main_in_stream", None)
+        if stream is None:
+            return
+        item = {
+            "render_id": render_id,
+            "data": object_data,
+        }
+        object_key = payload.get("object_key")
+        if object_key:
+            item["object_key"] = str(object_key)
+        try:
+            stream.put({"command": "net_spawn", "objects": [item]})
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            pass
+
+    def _apply_net_despawn(self, payload):
+        """Удаляет локальную копию предсказанного объекта."""
+
+        try:
+            render_id = int(payload.get("render_id") or 0)
+        except (TypeError, ValueError):
+            return
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted is None:
+            return
+        if render_id not in predicted:
+            return
+        predicted.discard(render_id)
+        authoritative = getattr(self, "_net_authoritative_ids", None)
+        if authoritative is not None:
+            authoritative.discard(render_id)
+        if render_id in getattr(self, "_sprites_by_render_id", {}):
+            self._remove_sprite({"render_id": render_id})
+        stream = getattr(self, "main_in_stream", None)
+        if stream is None:
+            return
+        try:
+            stream.put({"command": "net_despawn", "render_id": render_id})
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            pass
+
+    def _net_claimed_ids(self):
+        """render_id, за которые клиент шлёт заявки."""
+
+        ids = []
+        owner_id = int(getattr(self, "_net_owner_render_id", 0) or 0)
+        if owner_id:
+            ids.append(owner_id)
+        predicted = getattr(self, "_net_predicted_ids", ())
+        for render_id in sorted(predicted):
+            if render_id and render_id != owner_id:
+                ids.append(render_id)
+        return ids
+
+    def _reload_local_scene(self, change):
+        stream = getattr(self, "main_in_stream", None)
+        if stream is None:
+            return
+        action = "load" if int(getattr(change, "action", 1)) == 1 else "reset"
+        message = {
+            "command": "scene",
+            "action": action,
+            "remote": True,
+            "owner_render_id": int(
+                getattr(self, "_net_owner_render_id", 0) or 0
+            ),
+        }
+        scene = str(getattr(change, "scene", "") or "")
+        if action == "load" and scene:
+            message["path"] = scene
+        try:
+            stream.put(message)
+        except Exception:
+            self.print("не удалось перечитать локальную сцену")
 
     def _apply_net_snapshots(self):
         client = self.net_client
@@ -1618,8 +2127,11 @@ class Game(arcade.Window):
         self._net_last_sample_tick = sample_tick
 
         sprites = self._sprites_by_render_id
+        predicted = getattr(self, "_net_predicted_ids", ())
         for render_id, object_state in state.objects.items():
-            if render_id == owner_id:
+            if render_id == owner_id or render_id in predicted:
+                # Предсказанные объекты ведёт локальная симуляция: снапшот
+                # подтверждает только присутствие, но не перетирает позицию.
                 continue
             if render_id not in self._net_authoritative_ids:
                 self._net_authoritative_ids.add(render_id)
@@ -1740,7 +2252,14 @@ class Game(arcade.Window):
 
         if x != old_x or y != old_y:
             self._moving_render_ids.add(render_id)
-            self._record_position(render_id, (x, y), tick)
+            motion_ticks = getattr(self, "_net_last_motion_tick", None)
+            if motion_ticks is not None:
+                motion_ticks[render_id] = tick
+        # Отсчёт пишем и для неподвижного объекта: снапшот подтверждает, что он
+        # стоит на месте.  Иначе история обрывается на последнем движении,
+        # рендер уходит за её конец, экстраполирует объект вперёд, а затем
+        # откатывает назад, когда тот считается простаивающим.
+        self._record_position(render_id, (x, y), tick)
 
 
 class ManagedQueue:
@@ -1793,13 +2312,40 @@ def tact_counter(start, tact_time, EngineState, stop_event):
             "tick": int(elapsed / tact_time),
         })
 
-def _connect_net_client(args, scene_arg):
+def _client_ssl_context(args):
+    """Собирает TLS-контекст клиента по флагам CLI или ``None`` для TCP."""
+
+    enabled = getattr(args, "ssl", False) or bool(getattr(args, "ssl_cert", None))
+    if not enabled:
+        return None
+    from net.tls import create_client_context
+
+    cafile = getattr(args, "ssl_ca", None)
+    if not cafile and getattr(args, "ssl_cert", None):
+        # В режиме host сертификат сервера — самодостаточная точка доверия.
+        cafile = args.ssl_cert
+    if cafile and not os.path.isfile(cafile):
+        raise SystemExit(f"TLS: файл сертификата не найден: {cafile}")
+    try:
+        return create_client_context(
+            cafile, insecure=bool(getattr(args, "ssl_insecure", False))
+        )
+    except (OSError, ValueError) as error:
+        raise SystemExit(
+            f"TLS: не удалось загрузить сертификат "
+            f"{cafile or 'из системного хранилища'}: {error}"
+        ) from error
+
+
+def _connect_net_client(args, scene_arg, ssl_context=None):
     """Подключается к серверу с повторами: host-сервер стартует не мгновенно."""
 
     from net.client import NetClient
     from net.hashes import compute_hashes
 
     scene_hash, scripts_hash = compute_hashes(scene_arg)
+    if ssl_context is None:
+        ssl_context = _client_ssl_context(args)
     client = NetClient(
         args.host,
         args.port,
@@ -1807,6 +2353,8 @@ def _connect_net_client(args, scene_arg):
         scene_hash=scene_hash,
         scripts_hash=scripts_hash,
         token=args.token,
+        ssl_context=ssl_context,
+        server_hostname=getattr(args, "ssl_hostname", None),
     )
     deadline = time.monotonic() + NET_CONNECT_TIMEOUT
     last_error = None
@@ -1843,6 +2391,12 @@ def _start_host_server(args, scene_arg):
         command.append(scene_arg)
     if args.token:
         command.extend(["--token", args.token])
+    if args.aoi_radius is not None:
+        command.extend(["--aoi-radius", str(args.aoi_radius)])
+    if args.ssl_cert:
+        command.extend(["--ssl-cert", args.ssl_cert])
+        if args.ssl_key:
+            command.extend(["--ssl-key", args.ssl_key])
     env = os.environ.copy()
     if scene_arg:
         env["PYENGINE_SCENE"] = scene_arg
@@ -1869,7 +2423,44 @@ def main(argv=None):
                         help="файл сцены (по умолчанию PYENGINE_SCENE)")
     parser.add_argument("--max-players", type=int, default=8)
     parser.add_argument("--anticheat", choices=("log", "kick"), default="log")
+    parser.add_argument(
+        "--aoi-radius", type=float, default=None,
+        help="радиус зоны интереса для host-сервера; 0 — слать всё",
+    )
+    parser.add_argument(
+        "--ssl", action="store_true",
+        help="подключаться к серверу по TLS (join)",
+    )
+    parser.add_argument(
+        "--ssl-ca", default=None,
+        help="PEM-файл с доверенным сертификатом/цепочкой для проверки",
+    )
+    parser.add_argument(
+        "--ssl-insecure", action="store_true",
+        help="не проверять сертификат сервера (только для отладки)",
+    )
+    parser.add_argument(
+        "--ssl-hostname", default=None,
+        help="имя хоста для проверки сертификата (по умолчанию --host)",
+    )
+    parser.add_argument(
+        "--ssl-cert", default=None,
+        help="PEM-сертификат для host-сервера; включает TLS и для клиента",
+    )
+    parser.add_argument(
+        "--ssl-key", default=None,
+        help="PEM-ключ сертификата host-сервера",
+    )
     args = parser.parse_args(argv)
+
+    # TLS проверяем до создания Manager и процессов, чтобы опечатка в пути
+    # не оставляла после себя висящие shared memory и воркеры.
+    if args.ssl_cert:
+        keyfile = args.ssl_key or args.ssl_cert
+        for label, path in (("сертификат", args.ssl_cert), ("ключ", keyfile)):
+            if not os.path.isfile(path):
+                raise SystemExit(f"TLS: {label} не найден: {path}")
+    client_ssl_context = _client_ssl_context(args)
 
     # Manager остаётся только для событий ввода, которые читают скрипты.
     # Очереди команд, блокировки, статусы воркеров и реестр объектов больше
@@ -2007,6 +2598,8 @@ def main(argv=None):
     net_client = None
     host_process = None
     net_owner_render_id = 0
+    net_player_id = None
+    net_max_players = 0
     # Роль процесса Stream определяется режимом.  В сети сервер — единственный
     # источник истины, поэтому клиентский Stream не запускает реплицируемые
     # скрипты: он получает готовое состояние снапшотами.
@@ -2015,10 +2608,14 @@ def main(argv=None):
         try:
             if args.mode == "host":
                 host_process = _start_host_server(args, args.scene)
-            net_client, welcome = _connect_net_client(args, args.scene)
+            net_client, welcome = _connect_net_client(
+                args, args.scene, client_ssl_context
+            )
             net_owner_render_id = int(
                 getattr(welcome, "owner_render_id", 0) or 0
             )
+            net_player_id = int(getattr(welcome, "client_id", 0) or 0) or None
+            net_max_players = int(getattr(welcome, "max_players", 0) or 0)
             net_role = "client"
             print(
                 f"[NET] клиент {welcome.client_id}, "
@@ -2059,6 +2656,8 @@ def main(argv=None):
             "scene_file": args.scene,
             "net_role": net_role,
             "net_owner_render_id": net_owner_render_id,
+            "net_player_id": net_player_id,
+            "net_max_players": net_max_players,
         },
         daemon=False,
     )
@@ -2075,6 +2674,7 @@ def main(argv=None):
             overlay_settings,
             main_in_stream,
             console_out_stream,
+            net_client,
         ),
         daemon=True,
     ).start()

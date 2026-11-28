@@ -10,6 +10,7 @@ class OverlaySettings:
         self._lock = threading.Lock()
         self._features = {
             "collision": {"enabled": False, "color": (0, 255, 255, 255), "width": 2.0},
+            "trigger": {"enabled": False, "color": (255, 165, 0, 255), "width": 2.0},
             "info": {"enabled": False, "color": (255, 255, 255, 255)},
             "info_id": {"enabled": False},
             "info_name": {"enabled": False},
@@ -52,6 +53,81 @@ _CLEAR_SELECTORS = {
 def _clear_usage():
     print("Использование: clear <class|layer|name|type> <value>")
     print("Сокращения: c, l, n, t")
+
+
+def _scene_usage():
+    print("Использование: scene status")
+    print("              scene reset")
+    print("              scene load <path>")
+
+
+def _scene_command(args, main_in_stream, console_out_stream=None,
+                   net_client=None):
+    """Смена и сброс сцены во время симуляции.
+
+    В сети сценой управляет сервер: клиентская консоль только отправляет ему
+    встроенную команду ``engine.scene``.  Локальный Stream переключится после
+    ответного ``SCENE``, чтобы не разойтись с авторитетным миром.
+    """
+
+    if not args or args[0].lower() in {"help", "?"}:
+        _scene_usage()
+        return
+
+    action = args[0].lower()
+    if action not in {"status", "reset", "load", "switch"}:
+        _scene_usage()
+        return
+    if action in {"load", "switch"} and len(args) < 2:
+        _scene_usage()
+        return
+
+    if net_client is not None and action != "status":
+        payload = {"action": "load" if action == "switch" else action}
+        if action in {"load", "switch"}:
+            payload["path"] = " ".join(args[1:])
+        if net_client.send_command("engine.scene", payload):
+            print("Запрос на смену сцены отправлен серверу")
+        else:
+            print("Нет соединения с сервером")
+        return
+
+    if main_in_stream is None or console_out_stream is None:
+        print("Очередь команд движка недоступна")
+        return
+
+    payload = {"action": "load" if action == "switch" else action}
+    if action in {"load", "switch"}:
+        # Путь может содержать пробелы; case сохраняем, регистр важен на диске.
+        payload["path"] = " ".join(args[1:])
+
+    response = _stream_request(
+        main_in_stream,
+        console_out_stream,
+        "scene",
+        payload,
+        timeout=10.0,
+    )
+    if response is None:
+        return
+    if "error" in response:
+        print(f"Ошибка scene: {response['error']}")
+        return
+
+    if action == "status":
+        pending = " (выполняется смена)" if response.get("pending") else ""
+        print(
+            f"Сцена: {response.get('scene', '?')}, "
+            f"объектов: {response.get('objects', 0)}, "
+            f"поколение: {response.get('epoch', 0)}, "
+            f"режим: {response.get('mode', '?')}{pending}"
+        )
+        return
+
+    print(
+        f"Сцена загружена: {response.get('scene', '?')}, "
+        f"объектов: {response.get('objects', 0)}"
+    )
 
 
 def _stream_request(
@@ -189,6 +265,9 @@ def _overlay_command(args, overlay_settings):
         print("overlay [collision] [on|off|toggle|status]")
         print("overlay collision color <name|#RRGGBB>")
         print("overlay collision width <1..8>")
+        print("overlay trigger [on|off|toggle|status]")
+        print("overlay trigger color <name|#RRGGBB>")
+        print("overlay trigger width <1..8>")
         print("overlay info [on|off|toggle|status]")
         print("overlay info <id|name|coords|scripts|transform> [on|off|toggle]")
         return
@@ -223,7 +302,11 @@ def _overlay_command(args, overlay_settings):
                 print(f"{name}: {'on' if state['enabled'] else 'off'}")
             return
         args = ["collision", "status"]
-    feature = {"colliders": "collision", "collisions": "collision", "objects": "info"}.get(args[0], args[0])
+    feature = {
+        "colliders": "collision", "collisions": "collision",
+        "objects": "info",
+        "triggers": "trigger", "trigger_zones": "trigger", "zones": "trigger",
+    }.get(args[0], args[0])
     if feature not in overlay_settings.snapshot():
         print(f"Неизвестный overlay: {args[0]}")
         return
@@ -234,7 +317,7 @@ def _overlay_command(args, overlay_settings):
         overlay_settings.update(feature, enabled=enabled)
         print(f"overlay {feature}: {'on' if enabled else 'off'}")
     elif option == "status":
-        extra = f", color={settings['color']}, width={settings['width']}" if feature == "collision" else ""
+        extra = f", color={settings['color']}, width={settings['width']}" if feature in {"collision", "trigger"} else ""
         print(f"{feature}: {'on' if settings['enabled'] else 'off'}{extra}")
     elif option == "color" and len(args) == 3:
         try:
@@ -267,6 +350,7 @@ def console(
     overlay_settings=None,
     main_in_stream=None,
     console_out_stream=None,
+    net_client=None,
 ):
     vcache = ObjectCache(*vcache_data)
     icache = ObjectCache(*icache_data)
@@ -323,6 +407,11 @@ def console(
                     _clear_command(
                         raw_parts[1:], cache, vcache, main_in_stream,
                         console_out_stream,
+                    )
+                elif command == 'scene':
+                    _scene_command(
+                        raw_parts[1:], main_in_stream, console_out_stream,
+                        net_client,
                     )
                 else:
                     shared_queue.put(command)

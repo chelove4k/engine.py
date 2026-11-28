@@ -32,8 +32,10 @@ from config import (
     SCRIPT_UPDATE_PERIOD,
     unpack_pressed_keys,
 )
+from audio import ScriptAudio
 from caches import IdCache, VisualCache
 from memory_lib import FieldView, ValueCache
+from net.script_api import ScriptNet
 from scene import (
     RESERVED_COMPONENT_PROPERTIES,
     component_specs_from_data,
@@ -187,6 +189,86 @@ class TriggerEvent:
         self.object_type = target.get("type", "")
         position = target.get("position") or (0.0, 0.0)
         self.object_position = Vector2(position[0], position[1])
+
+
+class ClientCommandEvent:
+    """Прикладная команда, которую клиент отправил серверу.
+
+    Помимо имени и полезной нагрузки событие содержит полный контекст
+    перехвата: кто отправил команду и когда её увидел сервер.
+    """
+
+    def __init__(self, data):
+        self.data = dict(data)
+        name = data.get("command_name")
+        if name is None:
+            name = data.get("name", "")
+        self.name = str(name)
+        # Короткий алиас для обработчиков, которым важно только имя.
+        self.command = self.name
+        self.command_name = self.name
+        payload = data.get("payload")
+        self.payload = (
+            dict(payload) if isinstance(payload, dict) else
+            ({} if payload is None else {"value": payload})
+        )
+        self.seq = int(data.get("seq", 0) or 0)
+
+        # Время сервера: номер последнего выполненного тика, монотонные
+        # секунды (для измерения интервалов) и Unix-время (для логов).
+        self.tick = int(data.get("tick", 0) or 0)
+        self.time = float(data.get("time", 0.0) or 0.0)
+        self.timestamp = float(data.get("timestamp", 0.0) or 0.0)
+        # Тик, который клиент указал в заголовке команды.
+        self.client_tick = int(data.get("client_tick", 0) or 0)
+
+        # Отправитель.
+        self.client_id = int(data.get("client_id", 0) or 0)
+        self.player_id = self.client_id
+        self.player_name = str(data.get("player_name", ""))
+        self.peer = data.get("peer", "")
+        self.owner_render_id = int(data.get("owner_render_id", 0) or 0)
+
+    @property
+    def sender(self):
+        """Словарь с идентификацией отправителя."""
+
+        return {
+            "client_id": self.client_id,
+            "name": self.player_name,
+            "peer": self.peer,
+        }
+
+
+class PlayerEvent:
+    """Изменение состава игроков на сервере.
+
+    ``action`` равен ``"join"`` или ``"leave"``.  ``render_id`` — owner-слот
+    игрока в текущей сцене (0, если слот не выдан).  ``scene_reset`` отмечает
+    повторный вход после смены сцены: скрипты запускаются заново и должны
+    заново создать объекты игрока.
+    """
+
+    def __init__(self, data):
+        self.data = dict(data)
+        self.action = str(data.get("action", ""))
+        self.client_id = int(data.get("client_id", 0) or 0)
+        self.player_id = self.client_id
+        self.name = str(data.get("name", "") or "")
+        self.player_name = self.name
+        self.render_id = int(data.get("render_id", 0) or 0)
+        self.player_count = int(data.get("player_count", 0) or 0)
+        self.scene_reset = bool(data.get("scene_reset", False))
+        self.tick = int(data.get("tick", 0) or 0)
+        self.time = float(data.get("time", 0.0) or 0.0)
+
+    @property
+    def joined(self):
+        return self.action == "join"
+
+    @property
+    def left(self):
+        return self.action == "leave"
 
 
 class Keyboard:
@@ -1440,6 +1522,105 @@ class script:
         elif event.type == "exit":
             self.on_trigger_exit(event)
 
+    def on_client_command(self, event):
+        """Сервер перехватил прикладную команду клиента."""
+
+    def dispatch_client_command(self, data):
+        """Доставляет перехваченную команду клиента этому скрипту."""
+
+        if self.__dict__.get("_script__stopped"):
+            return
+        if not self.__dict__.get("_script__wants_client_commands", True):
+            return
+        event = (
+            data
+            if isinstance(data, ClientCommandEvent)
+            else ClientCommandEvent(data)
+        )
+        self.on_client_command(event)
+
+    def on_event(self, name, payload):
+        """Прикладное событие ``self.Net.send_event``.
+
+        ``name`` — имя события, ``payload`` — всегда словарь.  На клиенте и в
+        одиночной игре событие получают все скрипты процесса, на сервере его
+        рассылает ``GameServer`` клиентам.  Служебные имена ``audio.*`` и
+        ``engine.*`` обрабатывает рендерер и до скриптов не доходят.
+        """
+
+    def dispatch_event(self, name, payload):
+        """Доставляет прикладное событие, если переопределён ``on_event``."""
+
+        if self.__dict__.get("_script__stopped"):
+            return
+        if not self.__dict__.get("_script__wants_net_events", True):
+            return
+        if not isinstance(name, str) or not name:
+            return
+        if not isinstance(payload, dict):
+            payload = {} if payload is None else {"value": payload}
+        self.on_event(name, payload)
+
+    def on_player_join(self, event):
+        """На сервере игрок вошёл в игру или переподключился к новой сцене.
+
+        Объекты, созданные для игрока через ``self.Net.spawn_for``, живут до
+        его выхода или до смены сцены.  Обработчик вызывается на серверном
+        процессе для каждого скрипта; ``event.scene_reset`` сообщает, что
+        скрипты были запущены заново после смены сцены.
+        """
+
+    def on_player_leave(self, event):
+        """На сервере игрок вышел.
+
+        К этому моменту объекты, созданные через ``spawn_for`` для этого
+        игрока, уже удалены, а его ввод отвязан от скриптов.
+        """
+
+    def dispatch_player_event(self, data):
+        """Доставляет событие жизненного цикла игрока нужному колбэку."""
+
+        if self.__dict__.get("_script__stopped"):
+            return
+        if not self.__dict__.get("_script__wants_player_events", True):
+            return
+        event = data if isinstance(data, PlayerEvent) else PlayerEvent(data)
+        if event.action == "join":
+            self.on_player_join(event)
+        elif event.action == "leave":
+            self.on_player_leave(event)
+
+    def send_command(self, name, payload=None):
+        """Отправляет прикладную команду серверу (из клиентского скрипта).
+
+        Это не кадр ввода: команда не участвует в предсказании и не меняет
+        авторитетное состояние.  Сервер передаёт её своим скриптам вместе с
+        ``client_id``, именем игрока и временем перехвата.
+        """
+
+        stream = self.__dict__.get("_script__render_in_stream")
+        if stream is None:
+            game_object = self.__dict__.get("GameObject")
+            stream = getattr(game_object, "_render_in_stream", None)
+        if stream is None:
+            dependencies = current_dependencies() or {}
+            stream = dependencies.get("render_in_stream")
+        if stream is None:
+            return False
+        if payload is None:
+            payload = {}
+        elif not isinstance(payload, dict):
+            payload = {"value": payload}
+        try:
+            stream.put({
+                "command": "client_command",
+                "name": str(name),
+                "payload": payload,
+            })
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            return False
+        return True
+
     def is_pressed(self, button: str) -> bool:
         normalized = str(button).upper().replace("_", "")
         source = self.__dict__.get("_script__input_source")
@@ -1761,6 +1942,7 @@ class script:
         object_lock,
         camera_state,
         find_object_via_stream=False,
+        net_api=None,
     ):
         self.__engine_state = engine_state
         self.__objects_cache = objects_cache
@@ -1806,10 +1988,18 @@ class script:
             "tick_cache": self.__rawTick,
         }
         self.__main_in_stream = main_in_stream
+        self.__dict__["_script__render_in_stream"] = render_in_stream
         self.__find_object_via_stream = bool(find_object_via_stream)
         self.__stream_request_id = 0
         self.__last_fixed_tick = self.__current_tick()
         self.__script_started = False
+
+        # Скриптовая сетевая роль.  В одиночной игре и юнит-тестах остаётся
+        # инертным объектом: свойства читаются, события отбрасываются.
+        if net_api is None:
+            net_api = ScriptNet()
+        self.Net = net_api
+        self.Audio = ScriptAudio(net_api)
 
         try:
             self.GameObject = GameObject(game_object, deps=self.__dependencies)
@@ -1864,6 +2054,13 @@ class script:
             )
             self.__dict__["_script__wants_trigger_events"] = (
                 overrides("on_trigger_enter") or overrides("on_trigger_exit")
+            )
+            self.__dict__["_script__wants_client_commands"] = overrides(
+                "on_client_command"
+            )
+            self.__dict__["_script__wants_net_events"] = overrides("on_event")
+            self.__dict__["_script__wants_player_events"] = (
+                overrides("on_player_join") or overrides("on_player_leave")
             )
 
         except Exception:

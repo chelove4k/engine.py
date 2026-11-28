@@ -11,10 +11,12 @@ import time
 import types
 import unittest
 from collections import deque
+from pathlib import Path
 from unittest.mock import patch
 
 import console
 import render
+import scripter_runner
 from collision import convex_polygons_overlap, polygon_bounds, transform_polygon
 from memory_lib import FieldView, ObjectCache, ValueCache
 from pyengine import (
@@ -23,6 +25,8 @@ from pyengine import (
     Keyboard,
     Mouse,
     REGISTRATION_STASH_PREFIX,
+    ClientCommandEvent,
+    PlayerEvent,
     TriggerEvent,
     Vector2,
     VisualCache,
@@ -1787,6 +1791,40 @@ class TriggerTests(CacheTestCase):
         self.assertNotIn(10, stream._triggers)
         self.assertNotIn(10, stream._trigger_contacts)
 
+    def test_trigger_zone_is_published_and_removed_for_overlay(self):
+        stream, _visual, _identity = self.make_stream()
+        stream.render_in_stream = queue.Queue()
+
+        stream._Stream__remember_trigger(
+            10,
+            "arena",
+            1,
+            {"name": "arena", "class": "Zone"},
+            {"polygon": self.square, "position": [10, 20]},
+        )
+        added = stream.render_in_stream.get_nowait()
+        self.assertEqual(added["command"], "trigger_add")
+        self.assertEqual(added["render_id"], 10)
+        self.assertEqual(added["name"], "arena")
+        self.assertEqual(added["class"], "Zone")
+        self.assertEqual(added["points"], (
+            (5.0, 15.0), (15.0, 15.0), (15.0, 25.0), (5.0, 25.0)
+        ))
+
+        stream.render_in_stream = queue.Queue()
+        stream._Stream__forget_trigger(10)
+        removed = stream.render_in_stream.get_nowait()
+        self.assertEqual(removed, {"command": "trigger_remove", "render_id": 10})
+
+    def test_trigger_overlay_is_skipped_without_render_queue(self):
+        stream, _visual, _identity = self.make_stream()
+        stream._Stream__remember_trigger(
+            10, "arena", 1, {"name": "arena"},
+            {"polygon": self.square},
+        )
+        stream._Stream__forget_trigger(10)
+        self.assertNotIn(10, stream._triggers)
+
     def test_trigger_event_exposes_flat_fields(self):
         event = TriggerEvent({
             "type": "enter",
@@ -2288,6 +2326,74 @@ class InfoOverlayStaticTests(unittest.TestCase):
         self.assertIsNone(game._info_static_for(4))
 
 
+class TriggerOverlaySettingsTests(unittest.TestCase):
+    def test_trigger_overlay_defaults_off_and_toggles_with_console(self):
+        settings = console.OverlaySettings()
+        self.assertFalse(settings.get("trigger")["enabled"])
+        self.assertEqual(settings.get("trigger")["color"], (255, 165, 0, 255))
+
+        console._overlay_command(["trigger", "on"], settings)
+        self.assertTrue(settings.get("trigger")["enabled"])
+
+        console._overlay_command(["trigger", "color", "red"], settings)
+        self.assertEqual(settings.get("trigger")["color"], (255, 0, 0, 255))
+
+        console._overlay_command(["trigger", "width", "3"], settings)
+        self.assertEqual(settings.get("trigger")["width"], 3.0)
+
+        console._overlay_command(["triggers", "off"], settings)
+        self.assertFalse(settings.get("trigger")["enabled"])
+
+
+class TriggerOverlayQueueTests(unittest.TestCase):
+    def make_game(self):
+        game = render.Game.__new__(render.Game)
+        game._trigger_zones_by_render_id = {}
+        game._trigger_labels_by_render_id = {}
+        return game
+
+    def test_zone_is_stored_with_bounds_and_name(self):
+        game = self.make_game()
+        game._apply_trigger_zone({
+            "render_id": 3,
+            "points": [[0, 0], [2, 0], [2, 2], [0, 2]],
+            "name": "arena",
+            "class": "Zone",
+            "activates": {"class": ["Player"]},
+        })
+
+        zone = game._trigger_zones_by_render_id[3]
+        self.assertEqual(zone["name"], "arena")
+        self.assertEqual(zone["class"], "Zone")
+        self.assertEqual(zone["bounds"], (0.0, 2.0, 0.0, 2.0))
+        self.assertEqual(zone["activates"], {"class": ["Player"]})
+
+    def test_zone_removal(self):
+        game = self.make_game()
+        game._apply_trigger_zone({
+            "render_id": 3,
+            "points": [[0, 0], [2, 0], [2, 2], [0, 2]],
+            "name": "arena",
+        })
+        game._trigger_labels_by_render_id[3] = object()
+
+        game._remove_trigger_zone(3)
+
+        self.assertEqual(game._trigger_zones_by_render_id, {})
+        self.assertEqual(game._trigger_labels_by_render_id, {})
+
+    def test_invalid_zone_is_ignored(self):
+        game = self.make_game()
+        game.print = lambda *args, **kwargs: None
+
+        game._apply_trigger_zone({
+            "render_id": 3,
+            "points": [[0, 0], [1, 1]],
+        })
+
+        self.assertEqual(game._trigger_zones_by_render_id, {})
+
+
 class RenderQueueTests(unittest.TestCase):
     def test_render_queue_reads_dirty_segments_in_one_batch(self):
         calls = []
@@ -2563,6 +2669,49 @@ class SnapshotInterpolationTests(unittest.TestCase):
         probe._interpolate_sprite_positions(20.0)
         self.assertAlmostEqual(sprite.center_x, 15.0)
 
+    def test_confirmed_stop_does_not_extrapolate_forward(self):
+        probe = self.Probe()
+        sprite = self.Sprite()
+        probe._sprites_by_render_id = {2: sprite}
+        probe._world_data_by_render_id = {2: {"position": (10.0, 0.0)}}
+        # Два последних снапшота подтвердили остановку: их отсчёты совпадают.
+        probe._position_history_by_render_id[2] = deque(
+            [(0, 0.0, 0.0), (10, 10.0, 0.0), (15, 10.0, 0.0)],
+            maxlen=probe.POSITION_HISTORY_SIZE,
+        )
+        probe._moving_render_ids = {2}
+        probe._net_authoritative_ids = {2}
+        probe._net_interp_delay_ticks = 0.0
+        probe._net_extrapolation_ticks = 5.0
+        probe._net_last_motion_tick = {2: 10}
+
+        probe._interpolate_sprite_positions(22.0)
+
+        # Без подтверждённой остановки экстраполяция увела бы спрайт в 15.0,
+        # а затем откатила назад по таймауту простоя.
+        self.assertAlmostEqual(sprite.center_x, 10.0)
+
+    def test_confirmed_stop_leaves_moving_set_after_idle(self):
+        probe = self.Probe()
+        sprite = self.Sprite()
+        probe._sprites_by_render_id = {2: sprite}
+        probe._world_data_by_render_id = {2: {"position": (10.0, 0.0)}}
+        # История свежая: «неподвижные» отсчёты продолжают поступать, но
+        # последнее реальное движение было на тике 10.
+        probe._position_history_by_render_id[2] = deque(
+            [(20, 10.0, 0.0), (25, 10.0, 0.0)],
+            maxlen=probe.POSITION_HISTORY_SIZE,
+        )
+        probe._moving_render_ids = {2}
+        probe._net_authoritative_ids = {2}
+        probe._net_extrapolation_ticks = 5.0
+        probe._net_last_motion_tick = {2: 10}
+
+        probe._interpolate_sprite_positions(40.0)
+
+        self.assertNotIn(2, probe._moving_render_ids)
+        self.assertAlmostEqual(sprite.center_x, 10.0)
+
     def test_equal_position_updates_do_not_mark_sprite_moving(self):
         probe = self.Probe()
         sprite = self.Sprite()
@@ -2665,6 +2814,27 @@ class StreamScriptRoleTests(unittest.TestCase):
             )
         )
 
+    def test_client_predicts_dynamic_spawn_for_ids(self):
+        probe = self._stream("client", owner_render_id=5)
+        probe._net_predicted_ids = {42}
+        owner_network = {
+            "authority": "server",
+            "replication": "all",
+            "prediction": "owner",
+            "input": "owner",
+        }
+
+        self.assertTrue(
+            probe._Stream__should_run_script(
+                self._data(owner_network, render_id=42)
+            )
+        )
+        self.assertFalse(
+            probe._Stream__should_run_script(
+                self._data(owner_network, render_id=43)
+            )
+        )
+
     def test_observer_runs_no_owner_prediction(self):
         probe = self._stream("client", owner_render_id=0)
 
@@ -2694,6 +2864,150 @@ class StreamScriptRoleTests(unittest.TestCase):
                 "replication": "all",
             }),
         })
+
+
+class StreamNetSpawnTests(CacheTestCase):
+    """Клиент создаёт предсказанный объект с серверным ``render_id``."""
+
+    def make_stream(self):
+        visual, identity = self.make_caches()
+        stream = Stream.__new__(Stream)
+        stream.visual_cache = visual
+        stream.id_cache = identity
+        stream.objects_cache = {}
+        stream.object_lock = threading.Lock()
+        stream.render_in_stream = FakeResponseQueue()
+        stream.main_in_stream = FakeResponseQueue()
+        stream.main_out_stream = FakeResponseQueue()
+        stream.input_cache = {}
+        stream.engine_state = FakeEngineState()
+        stream.stream_time = FieldView(stream.engine_state, "time")
+        stream.tick_cache = ValueCache(0)
+        self.addCleanup(stream.tick_cache.close)
+        stream.camera_target_cache = ValueCache(-1)
+        self.addCleanup(stream.camera_target_cache.close)
+        stream._next_object_id = 0
+        stream._object_generation = 0
+        stream._next_render_id = 0
+        stream._free_render_ids = deque()
+        stream._render_generations = {}
+        stream._net_predicted_ids = set()
+        stream._net_owner_render_id = 0
+        stream.net_role = "client"
+        return stream
+
+    @staticmethod
+    def object_data(sprite="img.png"):
+        return {
+            "object_type": "dynamic_object",
+            "id": {"name": "bullet", "class": "Projectile"},
+            "visual": {
+                "sprite": sprite,
+                "position": [1, 2],
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+            "scripting": {
+                "scripts": [],
+                "network": {
+                    "authority": "server",
+                    "replication": "all",
+                    "prediction": "owner",
+                    "input": "owner",
+                },
+            },
+        }
+
+    def test_net_spawn_keeps_server_render_id(self):
+        stream = self.make_stream()
+
+        result = stream._Stream__register_net_object({
+            "render_id": 5,
+            "object_key": "bullet",
+            "data": self.object_data(),
+        })
+
+        self.assertEqual(result["render_id"], 5)
+        self.assertEqual(
+            stream.objects_cache[
+                (stream.INDEX_PREFIX, "render_id", 5)
+            ],
+            "bullet",
+        )
+        self.assertAlmostEqual(stream.visual_cache.get(5, "x"), 1.0)
+        self.assertIn(5, stream._net_predicted_ids)
+        self.assertTrue(stream._Stream__should_run_script({
+            "render_id": 5,
+            "scripting": self.object_data()["scripting"],
+        }))
+
+    def test_net_spawn_rejects_occupied_render_id(self):
+        stream = self.make_stream()
+        stream._Stream__register_net_object({
+            "render_id": 5,
+            "object_key": "bullet",
+            "data": self.object_data(),
+        })
+        other = self.object_data("other.png")
+        other["id"]["name"] = "other"
+
+        with self.assertRaises(ValueError):
+            stream._Stream__register_net_object({
+                "render_id": 5,
+                "object_key": "other",
+                "data": other,
+            })
+
+    def test_failed_net_spawn_reports_to_render(self):
+        stream = self.make_stream()
+        # Слот 5 уже занят локальным (непредсказываемым) объектом — например,
+        # динамическим объектом, созданным локальным скриптом.
+        deps = stream._Stream__dependencies()
+        blocker = GameObject(self.object_data("local.png"), deps=deps)
+        _, cached = stream._Stream__prepare_registration(
+            blocker._registration_record()
+        )
+        stream._Stream__register_one(
+            "blocker", cached, forced_render_id=5
+        )
+        stream._net_predicted_ids.discard(5)
+
+        stream._Stream__net_spawn({
+            "objects": [{
+                "render_id": 5,
+                "object_key": "bullet",
+                "data": self.object_data(),
+            }],
+        })
+
+        failed = [
+            message for message in stream.render_in_stream.items
+            if message.get("command") == "net_spawn_failed"
+        ]
+        self.assertEqual(failed, [{"command": "net_spawn_failed", "render_id": 5}])
+        self.assertNotIn(5, stream._net_predicted_ids)
+        # Занявший слот объект не пострадал.
+        self.assertIs(
+            stream.objects_cache[(stream.INDEX_PREFIX, "render_id", 5)],
+            "blocker",
+        )
+
+    def test_net_despawn_removes_local_object(self):
+        stream = self.make_stream()
+        stream._Stream__register_net_object({
+            "render_id": 5,
+            "object_key": "bullet",
+            "data": self.object_data(),
+        })
+
+        stream._Stream__net_despawn({"render_id": 5})
+
+        self.assertNotIn(5, stream._net_predicted_ids)
+        self.assertIsNone(
+            stream.objects_cache.get((stream.INDEX_PREFIX, "render_id", 5))
+        )
+        self.assertIsNone(stream.objects_cache.get("bullet"))
 
 
 class CreateObjectTests(CacheTestCase):
@@ -3438,6 +3752,507 @@ class StreamQueryCommandTests(CacheTestCase):
         })
         self.assertIn("console-stats", console_responses.items[-1])
         self.assertEqual(responses.items, [])
+
+
+class SceneSwitchTests(CacheTestCase):
+    """Сброс и смена сцены без перезапуска процесса Stream."""
+
+    def make_stream(self):
+        visual, identity = self.make_caches()
+        responses = FakeResponseQueue()
+        renders = FakeRequestQueue(responses)
+        engine_state = FakeEngineState()
+        stream_object = Stream.__new__(Stream)
+        stream_object.main_in_stream = FakeRequestQueue(responses)
+        stream_object.main_out_stream = responses
+        stream_object.console_out_stream = FakeResponseQueue()
+        stream_object.render_in_stream = renders
+        stream_object.input_cache = {}
+        stream_object.object_lock = threading.Lock()
+        stream_object.objects_cache = {}
+        stream_object.visual_cache = visual
+        stream_object.id_cache = identity
+        stream_object.engine_state = engine_state
+        stream_object.stream_time = FieldView(engine_state, "time")
+        stream_object.tick_cache = FieldView(engine_state, "tick")
+        stream_object.camera_target_cache = ValueCache(-1)
+        self.addCleanup(stream_object.camera_target_cache.close)
+        stream_object.net_role = "solo"
+        stream_object.scene_file = "scene1.json"
+        stream_object._scene_path = None
+        stream_object._scene_epoch = 0
+        stream_object._pending_scene = None
+        stream_object._scene_acked = set()
+        stream_object._scene_total = 0
+        stream_object._scene_deadline = None
+        stream_object._scene_token = 0
+        stream_object._next_object_id = 0
+        stream_object._next_render_id = 0
+        stream_object._object_generation = 0
+        stream_object._free_render_ids = deque()
+        stream_object._render_generations = {}
+        stream_object._triggers = {}
+        stream_object._trigger_contacts = {}
+        stream_object._last_trigger_tick = None
+        stream_object.worker_queues = []
+        stream_object.worker_ready = []
+        stream_object._script_complexity_cache = {}
+        return stream_object, visual, identity, responses, renders
+
+    def register(self, stream_object, responses, data, request_id):
+        game_object = GameObject(data, deps={
+            "visual_cache": stream_object.visual_cache,
+            "id_cache": stream_object.id_cache,
+            "objects_cache": {},
+            "lock": stream_object.object_lock,
+        })
+        stream_object._Stream__register({
+            "id": game_object._id,
+            "request_id": request_id,
+            "obj": game_object._GameObject__cache_record(),
+            "script_data": game_object.dict_data,
+        })
+        return game_object, responses.items[-1][request_id]
+
+    @staticmethod
+    def wall(name, class_name="Wall"):
+        return {
+            "object_type": "static_object",
+            "id": {"name": name, "class": class_name},
+            "visual": {
+                "sprite": "None", "position": [0, 0], "scale": 1,
+                "rotation": 0, "alpha": 1, "layer": 2,
+            },
+        }
+
+    def write_scene(self, objects):
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with handle:
+            json.dump(objects, handle)
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    @staticmethod
+    def registered_names(stream_object):
+        names = []
+        for object_key, record in stream_object.objects_cache.items():
+            if not stream_object._Stream__is_object_record(object_key, record):
+                continue
+            identity = record.get("dict_data", {}).get("_identity") or {}
+            names.append(identity.get("name"))
+        return names
+
+    def test_clear_all_objects_empties_registry_and_renderer(self):
+        stream_object, _, _, responses, renders = self.make_stream()
+        self.register(stream_object, responses, self.wall("a"), "a")
+        self.register(stream_object, responses, self.wall("b"), "b")
+        stream_object._Stream__remember_trigger(
+            99, "zone", 1, {"name": "zone"},
+            {"polygon": [[-1, -1], [1, -1], [1, 1], [-1, 1]]},
+        )
+        self.assertTrue(stream_object._triggers)
+
+        removed = stream_object._Stream__clear_all_objects()
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(self.registered_names(stream_object), [])
+        self.assertEqual(stream_object.objects_cache, {})
+        self.assertEqual(stream_object._triggers, {})
+        self.assertEqual(stream_object._trigger_contacts, {})
+        self.assertEqual(renders.messages[-1], {"command": "clear"})
+        self.assertEqual(sorted(stream_object._free_render_ids), [0, 1])
+
+    def test_scene_reset_reloads_original_scene(self):
+        stream_object, _, _, responses, renders = self.make_stream()
+        old, _ = self.register(stream_object, responses, self.wall("old"), "old")
+        path = self.write_scene([self.wall("new")])
+        stream_object._scene_path = path
+        renders.messages.clear()
+        stream_object.main_in_stream.messages.clear()
+
+        stream_object._Stream__scene_command({
+            "request_id": "reset",
+            "action": "reset",
+        })
+
+        payload = responses.items[-1]["reset"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["action"], "reset")
+        self.assertEqual(payload["objects"], 1)
+        self.assertEqual(payload["epoch"], 1)
+        self.assertNotIn(old._id, stream_object.objects_cache)
+        self.assertEqual(self.registered_names(stream_object), ["new"])
+
+        # Команды render из main_in_stream приходят после clear. Прогоняем
+        # их вручную, как это сделал бы поток очереди Stream.
+        for message in list(stream_object.main_in_stream.messages):
+            if message.get("command") == "render":
+                stream_object._Stream__render(message)
+        commands = [message.get("command") for message in renders.messages]
+        self.assertIn("clear", commands)
+        self.assertLess(commands.index("clear"), commands.index("add"))
+
+    def test_scene_load_switches_to_another_file(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        self.register(stream_object, responses, self.wall("old"), "old")
+        source = self.write_scene([self.wall("first"), self.wall("second")])
+        stream_object._scene_path = source
+        target = self.write_scene([self.wall("target")])
+
+        stream_object._Stream__scene_command({
+            "request_id": "load",
+            "action": "load",
+            "path": target,
+        })
+
+        payload = responses.items[-1]["load"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["action"], "load")
+        self.assertEqual(payload["scene"], target)
+        self.assertEqual(self.registered_names(stream_object), ["target"])
+        self.assertEqual(stream_object._scene_path, Path(target))
+
+    def test_bad_scene_path_keeps_current_scene(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        old, _ = self.register(stream_object, responses, self.wall("old"), "old")
+
+        stream_object._Stream__scene_command({
+            "request_id": "bad",
+            "action": "load",
+            "path": "definitely_missing_scene.json",
+        })
+
+        payload = responses.items[-1]["bad"]
+        self.assertIn("error", payload)
+        self.assertIn(old._id, stream_object.objects_cache)
+        self.assertEqual(stream_object._scene_epoch, 0)
+
+    def test_scene_switch_waits_for_worker_shutdown(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        old, _ = self.register(stream_object, responses, self.wall("old"), "old")
+        path = self.write_scene([self.wall("new")])
+        worker_queue = queue.Queue()
+        stream_object.worker_queues = [worker_queue]
+        stream_object.worker_ready = [True]
+
+        objects = stream_object._Stream__read_scene_objects(path)
+        stream_object._Stream__begin_scene_switch(
+            path, objects, {"request_id": "switch", "action": "load"}
+        )
+
+        command = worker_queue.get_nowait()
+        self.assertEqual(command["command"], "shutdown_all")
+        self.assertEqual(command["proc_id"], 0)
+        self.assertIsNotNone(stream_object._pending_scene)
+        # До подтверждения остановки старая сцена не тронута.
+        self.assertIn(old._id, stream_object.objects_cache)
+
+        stream_object._Stream__scene_ready({
+            "token": command["token"], "worker_id": 0,
+        })
+
+        self.assertIsNone(stream_object._pending_scene)
+        payload = responses.items[-1]["switch"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(self.registered_names(stream_object), ["new"])
+
+    def test_remote_scene_switch_updates_owner_and_notifies_workers(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        stream_object.net_role = "client"
+        stream_object._net_owner_render_id = 5
+        worker_queue = queue.Queue()
+        stream_object.worker_queues = [worker_queue]
+        stream_object.worker_ready = [True]
+        stream_object._scene_path = Path(self.write_scene([]))
+
+        stream_object._Stream__scene_command({
+            "request_id": "owner",
+            "action": "reset",
+            "remote": True,
+            "owner_render_id": 42,
+        })
+
+        shutdown = worker_queue.get_nowait()
+        self.assertEqual(shutdown["command"], "shutdown_all")
+        self.assertEqual(stream_object._net_owner_render_id, 42)
+
+        stream_object._Stream__scene_ready({
+            "token": shutdown["token"], "worker_id": 0,
+        })
+
+        payload = responses.items[-1]["owner"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(
+            worker_queue.get_nowait(),
+            {
+                "proc_id": 0,
+                "command": "set_net_owner",
+                "owner_render_id": 42,
+            },
+        )
+
+    def test_client_switch_requires_remote_flag(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        stream_object.net_role = "client"
+        stream_object._scene_path = Path(self.write_scene([]))
+
+        stream_object._Stream__scene_command({
+            "request_id": "net", "action": "reset",
+        })
+        payload = responses.items[-1]["net"]
+        self.assertIn("error", payload)
+        self.assertIn("сервер", payload["error"])
+
+        # Рендерер перечитывает сцену по уведомлению сервера — это внутренний
+        # путь, а не пользовательская команда.
+        stream_object._Stream__scene_command({
+            "request_id": "remote", "action": "reset", "remote": True,
+        })
+        payload = responses.items[-1]["remote"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["epoch"], 1)
+
+    def test_server_role_scene_switch_allowed(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        stream_object.net_role = "server"
+        path = self.write_scene([self.wall("new")])
+        stream_object._scene_path = Path(path)
+
+        stream_object._Stream__scene_command({
+            "request_id": "server", "action": "reset",
+        })
+
+        payload = responses.items[-1]["server"]
+        self.assertNotIn("error", payload)
+        self.assertEqual(self.registered_names(stream_object), ["new"])
+
+    def test_status_reports_scene_and_object_count(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        self.register(stream_object, responses, self.wall("a"), "a")
+        stream_object._scene_path = Path("access/scenes/scene1.json")
+
+        stream_object._Stream__scene_command({
+            "request_id": "status", "action": "status",
+        })
+
+        payload = responses.items[-1]["status"]
+        self.assertEqual(payload["objects"], 1)
+        self.assertEqual(payload["epoch"], 0)
+        self.assertEqual(payload["mode"], "solo")
+        self.assertFalse(payload["pending"])
+        self.assertIn("scene1.json", payload["scene"])
+
+    def test_pending_switch_rejects_stale_registrations(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        stream_object._pending_scene = {
+            "token": 1,
+            "path": Path("scene.json"),
+            "objects": [],
+            "data": {"request_id": "switch"},
+            "action": "load",
+        }
+
+        consumed = stream_object._Stream__handle_pending_scene_message({
+            "command": "register",
+            "request_id": "late",
+            "id": "late",
+            "obj": {"dict_data": {}},
+        })
+
+        self.assertTrue(consumed)
+        payload = responses.items[-1]["late"]
+        self.assertIn("error", payload)
+        self.assertNotIn("late", stream_object.objects_cache)
+
+    def test_scene_ready_ignores_wrong_token_and_duplicates(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        path = self.write_scene([self.wall("new")])
+        worker_queue = queue.Queue()
+        stream_object.worker_queues = [worker_queue]
+        stream_object.worker_ready = [True]
+        objects = stream_object._Stream__read_scene_objects(path)
+        stream_object._Stream__begin_scene_switch(
+            path, objects, {"request_id": "switch", "action": "load"}
+        )
+        token = stream_object._pending_scene["token"]
+
+        stream_object._Stream__scene_ready({
+            "token": token + 999, "worker_id": 0,
+        })
+        self.assertIsNotNone(stream_object._pending_scene)
+
+        stream_object._Stream__scene_ready({"token": token, "worker_id": 0})
+        self.assertIsNone(stream_object._pending_scene)
+        stream_object._Stream__scene_ready({"token": token, "worker_id": 0})
+        self.assertIsNone(stream_object._pending_scene)
+
+    def test_scene_timeout_finalizes_without_ack(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        self.register(stream_object, responses, self.wall("old"), "old")
+        path = self.write_scene([self.wall("new")])
+        objects = stream_object._Stream__read_scene_objects(path)
+        stream_object._pending_scene = {
+            "token": 5,
+            "path": Path(path),
+            "objects": objects,
+            "data": {"request_id": "timeout", "action": "load"},
+            "action": "load",
+        }
+        stream_object._scene_total = 1
+        stream_object._scene_acked = set()
+        stream_object._scene_deadline = time.monotonic() - 1.0
+
+        stream_object._Stream__poll_scene_timeout()
+
+        self.assertIsNone(stream_object._pending_scene)
+        self.assertEqual(self.registered_names(stream_object), ["new"])
+        self.assertNotIn("error", responses.items[-1]["timeout"])
+
+    def test_invalid_json_keeps_current_scene(self):
+        stream_object, _, _, responses, _renders = self.make_stream()
+        old, _ = self.register(stream_object, responses, self.wall("old"), "old")
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with handle:
+            handle.write("{not valid json")
+        self.addCleanup(os.unlink, handle.name)
+
+        stream_object._Stream__scene_command({
+            "request_id": "broken",
+            "action": "load",
+            "path": handle.name,
+        })
+
+        payload = responses.items[-1]["broken"]
+        self.assertIn("error", payload)
+        self.assertIn(old._id, stream_object.objects_cache)
+
+
+class SceneConsoleTests(unittest.TestCase):
+    def test_usage_is_printed_without_command(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            console._scene_command([], None, None)
+        self.assertIn("scene reset", buffer.getvalue())
+        self.assertIn("scene load", buffer.getvalue())
+
+    def test_status_prints_scene_summary(self):
+        out = queue.Queue()
+
+        class Responder:
+            def put(self, message):
+                out.put({message["request_id"]: {
+                    "scene": "a.json", "objects": 3, "epoch": 2,
+                    "mode": "solo", "pending": False,
+                }})
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            console._scene_command(["status"], Responder(), out)
+
+        text = buffer.getvalue()
+        self.assertIn("a.json", text)
+        self.assertIn("объектов: 3", text)
+        self.assertIn("поколение: 2", text)
+
+    def test_load_without_path_prints_usage(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            console._scene_command(["load"], None, None)
+        self.assertIn("scene load", buffer.getvalue())
+
+    def test_net_client_forwards_switch_to_server(self):
+        class FakeClient:
+            def __init__(self):
+                self.sent = []
+
+            def send_command(self, name, payload=None):
+                self.sent.append((name, payload))
+                return True
+
+        client = FakeClient()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            console._scene_command(["reset"], None, None, client)
+        self.assertEqual(client.sent, [("engine.scene", {"action": "reset"})])
+        self.assertIn("серверу", buffer.getvalue())
+
+        with contextlib.redirect_stdout(buffer):
+            console._scene_command(
+                ["load", "access/scenes/next.json"], None, None, client
+            )
+        self.assertEqual(client.sent[-1], (
+            "engine.scene",
+            {"action": "load", "path": "access/scenes/next.json"},
+        ))
+
+
+class ScripterRunnerSceneTests(unittest.TestCase):
+    @staticmethod
+    def make_runner():
+        runner = scripter_runner.scripter_runner.__new__(
+            scripter_runner.scripter_runner
+        )
+        runner.id = 0
+        runner._scripts = {}
+        runner._script_modules = {}
+        runner.main_in_stream = FakeRequestQueue(FakeResponseQueue())
+        runner.lock = threading.Lock()
+        runner.proccess_status_info = [0]
+        runner.core_time = types.SimpleNamespace(get=lambda: 0.0)
+        return runner
+
+    def test_shutdown_all_acks_scene_token(self):
+        runner = self.make_runner()
+        runner._script_modules["cached"] = object()
+
+        runner._scripter_runner__handle_worker_message({
+            "proc_id": 0, "command": "shutdown_all", "token": 7,
+        })
+
+        ack = runner.main_in_stream.messages[-1]
+        self.assertEqual(ack["command"], "scene_ready")
+        self.assertEqual(ack["token"], 7)
+        self.assertEqual(ack["worker_id"], 0)
+        self.assertEqual(runner._script_modules, {})
+
+    def test_net_scene_reset_recreates_input_sources(self):
+        from net.simulation import ServerSimulation
+
+        runner = self.make_runner()
+        runner._net_repeat_ticks = 4
+        runner.net = ServerSimulation(repeat_ticks=4)
+        runner.net.join(1, 10)
+        runner.net.join(2, 20)
+
+        runner._scripter_runner__handle_worker_message({
+            "proc_id": 0, "command": "net_scene_reset",
+        })
+
+        self.assertIsInstance(runner.net, ServerSimulation)
+        self.assertEqual(runner.net.repeat_ticks, 4)
+        self.assertEqual(runner.net.sources, {})
+        self.assertEqual(runner.net.bindings, {})
+
+    def test_shutdown_all_stops_scripts(self):
+        runner = self.make_runner()
+        stopped = []
+
+        class FakeScript:
+            def shutdown(self):
+                stopped.append(True)
+
+        runner._scripts = {1: (FakeScript(), 0, "a.py")}
+
+        runner._scripter_runner__handle_worker_message({
+            "proc_id": 0, "command": "shutdown_all", "token": 3,
+        })
+
+        self.assertEqual(stopped, [True])
+        self.assertEqual(runner._scripts, {})
 
 
 class IdentityIndexTests(CacheTestCase):
@@ -4289,6 +5104,416 @@ class CooperativeSchedulerTests(unittest.TestCase):
         self.assertEqual(other.clicks, [(55, 1), (66, 4)])
 
 
+class ClientCommandDispatchTests(unittest.TestCase):
+    """Команды клиента доставляются серверным скриптам с контекстом."""
+
+    class Probe(script):
+        def on_client_command(self, event):
+            self.commands.append(event)
+
+    def make_probe(self, *, wants=True, stopped=False):
+        probe = self.Probe.__new__(self.Probe)
+        probe.commands = []
+        probe.__dict__.update({
+            "_script__stopped": stopped,
+            "_script__wants_client_commands": wants,
+        })
+        return probe
+
+    @staticmethod
+    def event_data():
+        return {
+            "command": "client_command",
+            "command_name": "buy",
+            "payload": {"item": "sword"},
+            "seq": 3,
+            "client_tick": 40,
+            "client_id": 7,
+            "player_name": "Алиса",
+            "peer": "127.0.0.1:5555",
+            "owner_render_id": 10,
+            "tick": 39,
+            "time": 12.5,
+            "timestamp": 1700000000.0,
+        }
+
+    def test_event_exposes_sender_payload_and_time(self):
+        probe = self.make_probe()
+
+        probe.dispatch_client_command(self.event_data())
+
+        event = probe.commands[0]
+        self.assertIsInstance(event, ClientCommandEvent)
+        self.assertEqual(event.name, "buy")
+        self.assertEqual(event.payload, {"item": "sword"})
+        self.assertEqual(event.client_id, 7)
+        self.assertEqual(event.player_id, 7)
+        self.assertEqual(event.player_name, "Алиса")
+        self.assertEqual(event.owner_render_id, 10)
+        self.assertEqual(event.seq, 3)
+        self.assertEqual(event.tick, 39)
+        self.assertEqual(event.client_tick, 40)
+        self.assertAlmostEqual(event.time, 12.5)
+        self.assertAlmostEqual(event.timestamp, 1700000000.0)
+        self.assertEqual(event.sender["name"], "Алиса")
+
+    def test_disabled_or_stopped_script_ignores_command(self):
+        probe = self.make_probe(wants=False)
+        probe.dispatch_client_command(self.event_data())
+        self.assertEqual(probe.commands, [])
+
+        probe = self.make_probe(stopped=True)
+        probe.dispatch_client_command(self.event_data())
+        self.assertEqual(probe.commands, [])
+
+    def test_send_command_puts_message_for_renderer(self):
+        probe = self.Probe.__new__(self.Probe)
+        sent = []
+        probe.__dict__["_script__render_in_stream"] = types.SimpleNamespace(
+            put=sent.append
+        )
+
+        self.assertTrue(probe.send_command("ready", {"value": 1}))
+        self.assertEqual(
+            sent,
+            [{
+                "command": "client_command",
+                "name": "ready",
+                "payload": {"value": 1},
+            }],
+        )
+
+        probe.send_command("value", 5)
+        self.assertEqual(sent[-1]["payload"], {"value": 5})
+
+
+class ClientCommandRunnerTests(unittest.TestCase):
+    """Планировщик раздаёт одну команду всем серверным скриптам."""
+
+    class FakeCommandScript:
+        def __init__(self, name):
+            self.name = name
+            self.commands = []
+
+        def dispatch_client_command(self, data):
+            self.commands.append((self.name, data.get("command_name")))
+
+    def make_runner(self, scripts):
+        from scripter_runner import scripter_runner as Runner
+
+        runner = Runner.__new__(Runner)
+        runner.id = 0
+        runner.worker_queue = queue.Queue()
+        runner._scripts = dict(scripts)
+        return runner
+
+    def test_command_is_dispatched_to_all_scripts(self):
+        first = self.FakeCommandScript("first")
+        second = self.FakeCommandScript("second")
+        runner = self.make_runner({
+            0: (first, 0, "first.py"),
+            1: (second, 0, "second.py"),
+        })
+
+        runner._scripter_runner__handle_worker_message({
+            "command": "client_command",
+            "command_name": "buy",
+            "client_id": 1,
+        })
+
+        self.assertEqual(first.commands, [("first", "buy")])
+        self.assertEqual(second.commands, [("second", "buy")])
+
+
+class NetEventDispatchTests(unittest.TestCase):
+    """Прикладное событие вызывает ``on_event(name, payload)``."""
+
+    class Probe(script):
+        def on_event(self, name, payload):
+            self.events.append((name, payload))
+
+    def make_probe(self, *, wants=True, stopped=False):
+        probe = self.Probe.__new__(self.Probe)
+        probe.events = []
+        probe.__dict__.update({
+            "_script__stopped": stopped,
+            "_script__wants_net_events": wants,
+        })
+        return probe
+
+    def test_event_passes_name_and_payload(self):
+        probe = self.make_probe()
+        probe.dispatch_event("boom", {"x": 1})
+        self.assertEqual(probe.events, [("boom", {"x": 1})])
+
+    def test_non_dict_payload_is_wrapped(self):
+        probe = self.make_probe()
+        probe.dispatch_event("value", 5)
+        probe.dispatch_event("none", None)
+        self.assertEqual(probe.events, [
+            ("value", {"value": 5}),
+            ("none", {}),
+        ])
+
+    def test_disabled_or_stopped_script_ignores_event(self):
+        probe = self.make_probe(wants=False)
+        probe.dispatch_event("boom", {})
+        self.assertEqual(probe.events, [])
+
+        probe = self.make_probe(stopped=True)
+        probe.dispatch_event("boom", {})
+        self.assertEqual(probe.events, [])
+
+    def test_invalid_name_is_ignored(self):
+        probe = self.make_probe()
+        probe.dispatch_event("", {})
+        probe.dispatch_event(None, {})
+        self.assertEqual(probe.events, [])
+
+
+class NetEventRunnerTests(unittest.TestCase):
+    """Планировщик раздаёт одно событие всем скриптам процесса."""
+
+    class FakeEventScript:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.events = []
+
+        def dispatch_event(self, name, payload):
+            if self.fail:
+                raise RuntimeError("handler")
+            self.events.append((name, payload))
+
+    def make_runner(self, scripts):
+        from scripter_runner import scripter_runner as Runner
+
+        runner = Runner.__new__(Runner)
+        runner.id = 0
+        runner.worker_queue = queue.Queue()
+        runner._scripts = dict(scripts)
+        return runner
+
+    def test_event_is_dispatched_to_all_scripts(self):
+        first = self.FakeEventScript()
+        second = self.FakeEventScript()
+        runner = self.make_runner({
+            0: (first, 0, "first.py"),
+            1: (second, 0, "second.py"),
+        })
+
+        runner._scripter_runner__handle_worker_message({
+            "command": "dispatch_event",
+            "name": "boom",
+            "payload": {"x": 1},
+        })
+
+        self.assertEqual(first.events, [("boom", {"x": 1})])
+        self.assertEqual(second.events, [("boom", {"x": 1})])
+
+    def test_broken_handler_does_not_stop_others(self):
+        broken = self.FakeEventScript(fail=True)
+        alive = self.FakeEventScript()
+        runner = self.make_runner({
+            0: (broken, 0, "broken.py"),
+            1: (alive, 0, "alive.py"),
+        })
+
+        with patch("scripter_runner.traceback.print_exc"):
+            runner._scripter_runner__handle_worker_message({
+                "command": "dispatch_event",
+                "name": "boom",
+                "payload": {},
+            })
+
+        self.assertEqual(alive.events, [("boom", {})])
+
+    def test_invalid_event_is_ignored(self):
+        probe = self.FakeEventScript()
+        runner = self.make_runner({0: (probe, 0, "probe.py")})
+
+        runner._scripter_runner__handle_worker_message({
+            "command": "dispatch_event", "name": "", "payload": {},
+        })
+        runner._scripter_runner__handle_worker_message({
+            "command": "dispatch_event", "payload": {},
+        })
+
+        self.assertEqual(probe.events, [])
+
+
+class PlayerEventDispatchTests(unittest.TestCase):
+    """Хуки состава игроков вызываются по действию события."""
+
+    class Probe(script):
+        def on_player_join(self, event):
+            self.events.append(("join", event))
+
+        def on_player_leave(self, event):
+            self.events.append(("leave", event))
+
+    def make_probe(self, *, wants=True, stopped=False):
+        probe = self.Probe.__new__(self.Probe)
+        probe.events = []
+        probe.__dict__.update({
+            "_script__stopped": stopped,
+            "_script__wants_player_events": wants,
+        })
+        return probe
+
+    @staticmethod
+    def event_data(action="join"):
+        return {
+            "command": "player_event",
+            "action": action,
+            "client_id": 7,
+            "name": "Алиса",
+            "render_id": 10,
+            "player_count": 3,
+            "scene_reset": True,
+            "tick": 42,
+            "time": 1.5,
+        }
+
+    def test_join_and_leave_call_their_hooks(self):
+        probe = self.make_probe()
+
+        probe.dispatch_player_event(self.event_data("join"))
+        probe.dispatch_player_event(self.event_data("leave"))
+
+        kinds = [kind for kind, _ in probe.events]
+        self.assertEqual(kinds, ["join", "leave"])
+        event = probe.events[0][1]
+        self.assertIsInstance(event, PlayerEvent)
+        self.assertTrue(event.joined)
+        self.assertFalse(event.left)
+        self.assertEqual(event.client_id, 7)
+        self.assertEqual(event.player_id, 7)
+        self.assertEqual(event.name, "Алиса")
+        self.assertEqual(event.player_name, "Алиса")
+        self.assertEqual(event.render_id, 10)
+        self.assertEqual(event.player_count, 3)
+        self.assertTrue(event.scene_reset)
+        self.assertEqual(event.tick, 42)
+        self.assertAlmostEqual(event.time, 1.5)
+
+    def test_disabled_or_stopped_script_ignores_player_event(self):
+        probe = self.make_probe(wants=False)
+        probe.dispatch_player_event(self.event_data())
+        self.assertEqual(probe.events, [])
+
+        probe = self.make_probe(stopped=True)
+        probe.dispatch_player_event(self.event_data())
+        self.assertEqual(probe.events, [])
+
+    def test_unknown_action_is_ignored(self):
+        probe = self.make_probe()
+        probe.dispatch_player_event(self.event_data("reset"))
+        self.assertEqual(probe.events, [])
+
+
+class PlayerEventRunnerTests(unittest.TestCase):
+    """Планировщик раздаёт событие игрока всем серверным скриптам."""
+
+    class FakeScript:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.events = []
+
+        def dispatch_player_event(self, data):
+            if self.fail:
+                raise RuntimeError("handler")
+            self.events.append(data)
+
+    def make_runner(self, scripts):
+        from scripter_runner import scripter_runner as Runner
+
+        runner = Runner.__new__(Runner)
+        runner.id = 0
+        runner.worker_queue = queue.Queue()
+        runner._scripts = dict(scripts)
+        return runner
+
+    def test_player_event_is_dispatched_to_all_scripts(self):
+        first = self.FakeScript()
+        second = self.FakeScript()
+        runner = self.make_runner({
+            0: (first, 0, "first.py"),
+            1: (second, 0, "second.py"),
+        })
+
+        runner._scripter_runner__handle_worker_message({
+            "command": "player_event",
+            "action": "join",
+            "client_id": 1,
+        })
+
+        self.assertEqual(len(first.events), 1)
+        self.assertEqual(first.events[0]["action"], "join")
+        self.assertEqual(len(second.events), 1)
+
+    def test_broken_handler_does_not_stop_others(self):
+        broken = self.FakeScript(fail=True)
+        alive = self.FakeScript()
+        runner = self.make_runner({
+            0: (broken, 0, "broken.py"),
+            1: (alive, 0, "alive.py"),
+        })
+
+        with patch("scripter_runner.traceback.print_exc"):
+            runner._scripter_runner__handle_worker_message({
+                "command": "player_event", "action": "leave",
+                "client_id": 1,
+            })
+
+        self.assertEqual(len(alive.events), 1)
+
+    def test_invalid_player_event_is_ignored(self):
+        probe = self.FakeScript()
+        runner = self.make_runner({0: (probe, 0, "probe.py")})
+
+        runner._scripter_runner__handle_worker_message({
+            "command": "player_event", "action": "reset", "client_id": 1,
+        })
+        runner._scripter_runner__handle_worker_message({
+            "command": "player_event", "client_id": 1,
+        })
+
+        self.assertEqual(probe.events, [])
+
+
+class StreamEventDispatchTests(unittest.TestCase):
+    """Stream передаёт прикладное событие каждому скриптовому процессу."""
+
+    def make_stream(self):
+        stream_object = Stream.__new__(Stream)
+        stream_object.worker_queues = [queue.Queue(), queue.Queue()]
+        return stream_object
+
+    def test_event_copies_proc_id_per_worker(self):
+        stream_object = self.make_stream()
+
+        stream_object._Stream__dispatch_event({
+            "name": "boom",
+            "payload": {"x": 1},
+        })
+
+        for worker_id, worker_queue in enumerate(stream_object.worker_queues):
+            self.assertEqual(worker_queue.get_nowait(), {
+                "proc_id": worker_id,
+                "command": "dispatch_event",
+                "name": "boom",
+                "payload": {"x": 1},
+            })
+
+    def test_invalid_event_is_ignored(self):
+        stream_object = self.make_stream()
+
+        stream_object._Stream__dispatch_event({"name": "", "payload": {}})
+
+        for worker_queue in stream_object.worker_queues:
+            self.assertTrue(worker_queue.empty())
+
+
 class NetworkClickDispatchTests(unittest.TestCase):
     """Серверный клик доставляется только скрипту своего объекта."""
 
@@ -4384,6 +5609,7 @@ class NetRenderTests(unittest.TestCase):
         game._net_mouse_world = (0.0, 0.0)
         game._net_pending_clicks = []
         game._net_owner_render_id = 7
+        game._net_predicted_ids = set()
         game._world_data_by_render_id = {}
         game._net_authoritative_ids = set()
         game._net_pending_render_state = {}
@@ -4480,6 +5706,170 @@ class NetRenderTests(unittest.TestCase):
         self.assertIn(9, game._net_pending_render_state)
         self.assertEqual(game._net_applied_tick, 100)
 
+    def test_stationary_snapshot_extends_remote_history(self):
+        from net.state import ObjectState
+
+        game = self._game()
+        game._net_last_motion_tick = {}
+        sprite = self._Sprite()
+        game._sprites_by_render_id[8] = sprite
+        game._world_data_by_render_id[8] = self._world(12.0, 4.0)
+        game._net_sprite_paths[8] = "player.png"
+        state = ObjectState("player.png", 1, 12.0, 4.0)
+
+        game._apply_net_object_state(8, sprite, state, 105)
+        game._apply_net_object_state(8, sprite, state, 110)
+
+        # Позиция не менялась, но отсчёты продолжают поступать: история не
+        # обрывается на последнем движении и рендер не уходит за её конец.
+        self.assertEqual(
+            [tick for tick, _position in game._position_history_by_render_id[8]],
+            [105, 110],
+        )
+        self.assertNotIn(8, game._moving_render_ids)
+        self.assertEqual(game._net_last_motion_tick, {})
+
+    def test_send_input_claims_owner_and_predicted_objects(self):
+        game = self._game()
+        game._net_predicted_ids = {42}
+        game._world_data_by_render_id[7] = self._world(1.0, 1.0)
+        game._world_data_by_render_id[42] = self._world(2.0, 3.0)
+        client = self._NetClient()
+
+        game._send_net_input(client)
+
+        self.assertEqual(
+            [claim[0] for claim in client.frames[0].claims], [7, 42]
+        )
+
+    def test_snapshot_does_not_override_predicted_object(self):
+        from net.state import ObjectState, SnapshotState
+
+        game = self._game()
+        game._net_predicted_ids = {42}
+        sprite = self._Sprite()
+        game._sprites_by_render_id[42] = sprite
+        game._world_data_by_render_id[42] = self._world(5.0, 6.0)
+        state = SnapshotState()
+        state.put(42, ObjectState("bullet.png", 1, 99.0, 98.0))
+        game.net_client = self._NetClient(
+            snapshot=types.SimpleNamespace(tick=100), state=state
+        )
+
+        game._apply_net_snapshots()
+
+        self.assertNotIn(42, game._net_authoritative_ids)
+        self.assertEqual(
+            game._world_data_by_render_id[42]["position"], (5.0, 6.0)
+        )
+
+    def test_correction_applies_to_predicted_object(self):
+        from net.protocol import Correction
+        from net.reconcile import CorrectionBuffer
+
+        game = self._game()
+        game._net_predicted_ids = {42}
+        game._net_corrections = CorrectionBuffer(decay=60.0)
+        game._world_data_by_render_id[42] = self._world(1.0, 1.0, 10.0)
+        game.main_in_stream = types.SimpleNamespace(put=lambda message: None)
+        game.net_client = self._NetClient(corrections=[
+            Correction(render_id=42, x=1.5, y=0.5, rotation=12.0),
+        ])
+
+        game._apply_net_corrections()
+
+        # База рендера — серверная; поправка обратного знака держит спрайт на
+        # старом месте и плавно ведёт к новой базе (без двойного сдвига).
+        self.assertEqual(
+            game._world_data_by_render_id[42]["position"], (1.5, 0.5)
+        )
+        dx, dy, _drot = game._net_corrections.sample(42)
+        self.assertAlmostEqual(dx, -0.5, delta=1e-3)
+        self.assertAlmostEqual(dy, 0.5, delta=1e-3)
+
+    def test_net_spawn_forwards_object_to_stream(self):
+        game = self._game()
+        commands = []
+
+        class Stream:
+            def put(self, message):
+                commands.append(message)
+
+        game.main_in_stream = Stream()
+
+        game._apply_net_spawn({
+            "render_id": 42,
+            "object": {"object_type": "dynamic_object"},
+        })
+
+        self.assertIn(42, game._net_predicted_ids)
+        self.assertEqual(commands[0]["command"], "net_spawn")
+        self.assertEqual(commands[0]["objects"][0]["render_id"], 42)
+
+    def test_net_spawn_removes_only_authoritative_sprite(self):
+        game = self._game()
+        game._net_predicted_ids = set()
+        game._sprites_by_render_id = {42: object()}
+        removed = []
+        game._remove_sprite = lambda data: removed.append(data)
+
+        # Локальный объект в слоте: спрайт трогать нельзя, слот уже принадлежит
+        # локальной сцене, а Stream ответит net_spawn_failed.
+        game._net_authoritative_ids = set()
+        game._apply_net_spawn({
+            "render_id": 42,
+            "object": {"object_type": "dynamic_object"},
+        })
+        self.assertEqual(removed, [])
+
+        # Авторитетный спрайт из снапшота: его заменяет локальная копия.
+        game._net_predicted_ids.clear()
+        game._net_authoritative_ids = {42}
+        game._apply_net_spawn({
+            "render_id": 42,
+            "object": {"object_type": "dynamic_object"},
+        })
+        self.assertEqual(removed, [{"render_id": 42}])
+
+    def test_net_despawn_forwards_only_predicted_object(self):
+        game = self._game()
+        commands = []
+
+        class Stream:
+            def put(self, message):
+                commands.append(message)
+
+        game.main_in_stream = Stream()
+        game._apply_net_despawn({"render_id": 42})
+        self.assertEqual(commands, [])
+
+        game._net_predicted_ids.add(42)
+        game._apply_net_despawn({"render_id": 42})
+        self.assertNotIn(42, game._net_predicted_ids)
+        self.assertEqual(
+            commands[0], {"command": "net_despawn", "render_id": 42}
+        )
+
+    def test_net_spawn_failed_drops_prediction(self):
+        game = self._game()
+        game._net_predicted_ids.add(42)
+        messages = [{"command": "net_spawn_failed", "render_id": 42}]
+
+        class Queue:
+            def get_nowait(self):
+                if messages:
+                    return messages.pop(0)
+                raise queue.Empty
+
+        game.render_in_stream = Queue()
+        game._sprites_by_render_id = {}
+        game._sort_render_layers = lambda: None
+        game.print = lambda *args, **kwargs: None
+
+        game._render_queue()
+
+        self.assertNotIn(42, game._net_predicted_ids)
+
     def test_correction_becomes_decaying_visual_offset(self):
         from net.protocol import Correction
         from net.reconcile import CorrectionBuffer
@@ -4487,6 +5877,7 @@ class NetRenderTests(unittest.TestCase):
         game = self._game()
         game._net_corrections = CorrectionBuffer(decay=60.0)
         game._world_data_by_render_id[7] = self._world(1.0, 1.0, 10.0)
+        game.main_in_stream = types.SimpleNamespace(put=lambda message: None)
         game.net_client = self._NetClient(corrections=[
             Correction(render_id=7, x=1.5, y=0.5, rotation=12.0),
             Correction(render_id=99, x=5.0, y=5.0),
@@ -4494,10 +5885,14 @@ class NetRenderTests(unittest.TestCase):
 
         game._apply_net_corrections()
 
+        # База уже серверная, поправка обратного знака: спрайт не прыгает.
+        self.assertEqual(
+            game._world_data_by_render_id[7]["position"], (1.5, 0.5)
+        )
         dx, dy, drot = game._net_corrections.sample(7)
-        self.assertAlmostEqual(dx, 0.5, delta=1e-3)
-        self.assertAlmostEqual(dy, -0.5, delta=1e-3)
-        self.assertAlmostEqual(drot, 2.0, delta=1e-3)
+        self.assertAlmostEqual(dx, -0.5, delta=1e-3)
+        self.assertAlmostEqual(dy, 0.5, delta=1e-3)
+        self.assertAlmostEqual(drot, -2.0, delta=1e-3)
         self.assertEqual(game._net_corrections.sample(99), (0.0, 0.0, 0.0))
 
     def test_snapshot_spawns_remote_sprite_for_unknown_id(self):
@@ -4568,6 +5963,151 @@ class NetRenderTests(unittest.TestCase):
 
         game.net_client = self._NetClient()
         self.assertTrue(game._net_suppresses_local_click())
+
+    def test_correction_rebases_predicted_object(self):
+        from net.protocol import Correction
+        from net.reconcile import CorrectionBuffer
+
+        game = self._game()
+        game._net_corrections = CorrectionBuffer(decay=60.0)
+        game._world_data_by_render_id[7] = self._world(1.0, 1.0, 10.0)
+        messages = []
+        game.main_in_stream = types.SimpleNamespace(put=messages.append)
+        game.net_client = self._NetClient(corrections=[
+            Correction(
+                render_id=7,
+                x=2.5,
+                y=1.5,
+                rotation=12.0,
+                scale=1.5,
+                alpha=0.5,
+            ),
+        ])
+
+        game._apply_net_corrections()
+
+        # Клиентский Stream получает истинное состояние: предсказание
+        # продолжит с серверной позиции, а не будет вечно отставать от неё.
+        self.assertEqual(len(messages), 1)
+        message = messages[0]
+        self.assertEqual(message["command"], "net_correction")
+        self.assertEqual(message["render_id"], 7)
+        self.assertAlmostEqual(message["x"], 2.5)
+        self.assertAlmostEqual(message["y"], 1.5)
+        self.assertAlmostEqual(message["rotation"], 12.0)
+        self.assertAlmostEqual(message["scale"], 1.5)
+        self.assertAlmostEqual(message["alpha"], 0.5)
+
+        # Визуальная поправка — старая разница с обратным знаком: база уже
+        # новая, поэтому спрайт остаётся на месте и плавно доезжает до неё.
+        self.assertEqual(
+            game._world_data_by_render_id[7]["position"], (2.5, 1.5)
+        )
+        dx, dy, _drot = game._net_corrections.sample(7)
+        self.assertAlmostEqual(dx, -1.5, delta=1e-3)
+        self.assertAlmostEqual(dy, -0.5, delta=1e-3)
+        # Инвариант непрерывности: новая база + поправка = прежнее место.
+        self.assertAlmostEqual(2.5 + dx, 1.0, delta=1e-3)
+        self.assertAlmostEqual(1.5 + dy, 1.0, delta=1e-3)
+
+    def test_correction_rebases_owner_history_sample(self):
+        import collections
+        from net.protocol import Correction
+        from net.reconcile import CorrectionBuffer
+
+        game = self._game()
+        game._net_corrections = CorrectionBuffer(decay=60.0)
+        game._world_data_by_render_id[7] = self._world(1.0, 1.0, 10.0)
+        game._position_history_by_render_id[7] = collections.deque(
+            [(100, 1.0, 1.0)]
+        )
+        game.main_in_stream = types.SimpleNamespace(put=lambda message: None)
+        game.net_client = self._NetClient(corrections=[
+            Correction(render_id=7, x=2.5, y=1.5, rotation=12.0),
+        ])
+
+        game._apply_net_corrections()
+
+        # Последний отсчёт истории заменён серверным на том же тике: кадр
+        # между коррекцией и следующим fixed_update не откатится назад.
+        self.assertEqual(
+            tuple(game._position_history_by_render_id[7][-1]),
+            (100, 2.5, 1.5),
+        )
+
+    def test_repeated_corrections_are_logged_once(self):
+        from net.protocol import Correction
+        from net.reconcile import CorrectionBuffer
+
+        game = self._game()
+        game._net_corrections = CorrectionBuffer(decay=60.0)
+        game._world_data_by_render_id[7] = self._world(1.0, 1.0)
+        game.main_in_stream = types.SimpleNamespace(put=lambda message: None)
+        printed = []
+        game.print = lambda *args, **kwargs: printed.append(args[0])
+        game.net_client = self._NetClient(corrections=[
+            Correction(render_id=7, x=2.0, y=1.0),
+            Correction(render_id=7, x=3.0, y=1.0),
+        ])
+
+        game._apply_net_corrections()
+
+        self.assertEqual(len(printed), 1)
+        self.assertIn("коррекция 7", printed[0])
+
+
+class StreamCorrectionTests(unittest.TestCase):
+    """Приём серверной коррекции в клиентском Stream."""
+
+    class _Cache:
+        capacity = 32
+
+        def __init__(self):
+            self.written = {}
+
+        def set_many(self, render_id, values):
+            self.written[render_id] = dict(values)
+
+    class _State:
+        def get_many(self, segment_id, fields):
+            return {"time": 3.5, "tick": 350}
+
+    def _stream(self):
+        stream = Stream.__new__(Stream)
+        stream.visual_cache = self._Cache()
+        stream.engine_state = self._State()
+        stream.print = lambda *args, **kwargs: None
+        return stream
+
+    def test_correction_writes_authoritative_state(self):
+        stream = self._stream()
+
+        stream._Stream__net_correction({
+            "render_id": 7,
+            "x": 1.5,
+            "y": 2.5,
+            "rotation": 30.0,
+            "scale": 2.0,
+            "alpha": 0.5,
+        })
+
+        values = stream.visual_cache.written[7]
+        self.assertAlmostEqual(values["x"], 1.5)
+        self.assertAlmostEqual(values["y"], 2.5)
+        self.assertAlmostEqual(values["rotation"], 30.0)
+        self.assertAlmostEqual(values["scale"], 2.0)
+        self.assertAlmostEqual(values["alpha"], 0.5)
+        self.assertEqual(values["tick"], 350)
+        self.assertAlmostEqual(values["sim_time"], 3.5)
+
+    def test_invalid_render_id_is_ignored(self):
+        stream = self._stream()
+
+        stream._Stream__net_correction({"render_id": 0})
+        stream._Stream__net_correction({"render_id": 32})
+        stream._Stream__net_correction({"render_id": "нет"})
+
+        self.assertEqual(stream.visual_cache.written, {})
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import selectors
 import socket
+import ssl
 import struct
 import time
 
@@ -47,6 +48,9 @@ class TcpConnection:
         "dropped",
         "last_recv",
         "last_send",
+        "tls",
+        "handshaking",
+        "_tls_wants_write",
     )
 
     def __init__(
@@ -56,6 +60,7 @@ class TcpConnection:
         *,
         max_frame: int = MAX_FRAME_BYTES,
         pending_limit: int = MAX_PENDING_BYTES,
+        tls_handshake: bool = False,
     ):
         sock.setblocking(False)
         try:
@@ -77,6 +82,56 @@ class TcpConnection:
         self.dropped = 0
         self.last_recv = time.monotonic()
         self.last_send = time.monotonic()
+        # TLS: ``handshaking`` — рукопожатие ещё не завершено, прикладные
+        # кадры ждут в ``_out`` (или ещё не поставлены в очередь).
+        self.tls = isinstance(sock, ssl.SSLSocket)
+        self.handshaking = bool(tls_handshake)
+        self._tls_wants_write = False
+
+    # -- TLS --------------------------------------------------------------
+
+    def _do_handshake(self) -> bool:
+        """Продвигает TLS-рукопожатие. ``True`` — оно завершено."""
+
+        try:
+            self.sock.do_handshake()
+        except ssl.SSLWantReadError:
+            self._tls_wants_write = False
+            return False
+        except ssl.SSLWantWriteError:
+            self._tls_wants_write = True
+            return False
+        except (ssl.SSLError, OSError) as error:
+            self.close()
+            raise ConnectionClosed(f"TLS: {error}") from error
+        self.handshaking = False
+        self._tls_wants_write = False
+        return True
+
+    @property
+    def wants_write(self) -> bool:
+        """Нужно ли ждать ``EVENT_WRITE`` (данные или TLS-рукопожатие)."""
+
+        if self.pending_bytes:
+            return True
+        return self.handshaking and self._tls_wants_write
+
+    @property
+    def decrypted_pending(self) -> bool:
+        """Есть ли у TLS данные, ожидающие разбора без нового чтения сокета."""
+
+        if self.closed:
+            return False
+        if self.handshaking:
+            return False
+        if self.pending_input:
+            return True
+        if not self.tls:
+            return False
+        try:
+            return self.sock.pending() > 0
+        except (OSError, ValueError):
+            return False
 
     # -- отправка ---------------------------------------------------------
 
@@ -110,6 +165,8 @@ class TcpConnection:
 
         if self.closed:
             raise ConnectionClosed("Соединение закрыто")
+        if self.handshaking and not self._do_handshake():
+            return False
         while self._out_offset < len(self._out):
             try:
                 sent = self.sock.send(memoryview(self._out)[self._out_offset:])
@@ -149,6 +206,8 @@ class TcpConnection:
 
         if self.closed:
             raise ConnectionClosed("Соединение закрыто")
+        if self.handshaking and not self._do_handshake():
+            return []
         try:
             while True:
                 chunk = self.sock.recv(65536)
@@ -160,8 +219,10 @@ class TcpConnection:
                 self.last_recv = time.monotonic()
         except InterruptedError:
             pass
-        except BlockingIOError:
+        except (BlockingIOError, ssl.SSLWantReadError):
             pass
+        except ssl.SSLZeroReturnError:
+            self._peer_closed = True
         except OSError as error:
             self.close()
             raise ConnectionClosed(str(error)) from error
@@ -189,6 +250,21 @@ class TcpConnection:
 
     # -- завершение -------------------------------------------------------
 
+    def shutdown_write(self) -> None:
+        """Закрывает отправку, оставляя чтение: пир успеет прочитать хвост.
+
+        Нужно для ``BYE`` при кике: если сразу закрыть сокет, RST на Windows
+        может выбросить уже отправленное сообщение вместе с непрочитанным
+        вводом клиента, и тот не узнает причину отключения.
+        """
+
+        if self.closed:
+            return
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
     def close(self) -> None:
         if self.closed:
             return
@@ -214,6 +290,7 @@ class TcpListener:
         backlog: int = 64,
         max_frame: int = MAX_FRAME_BYTES,
         pending_limit: int = MAX_PENDING_BYTES,
+        ssl_context: ssl.SSLContext | None = None,
     ):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -223,6 +300,8 @@ class TcpListener:
         self.sock = sock
         self.max_frame = max_frame
         self.pending_limit = pending_limit
+        # TLS-контекст сервера; ``None`` — обычный TCP.
+        self.ssl_context = ssl_context
 
     @property
     def address(self) -> tuple[str, int]:
@@ -241,11 +320,25 @@ class TcpListener:
             if self.sock.fileno() < 0:
                 return None
             raise
+        if self.ssl_context is not None:
+            try:
+                sock = self.ssl_context.wrap_socket(
+                    sock, server_side=True, do_handshake_on_connect=False
+                )
+            except (ssl.SSLError, OSError):
+                # Битая настройка сертификата или мгновенный обрыв: не роняем
+                # сервер из-за одного соединения.
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return None
         return TcpConnection(
             sock,
             peer,
             max_frame=self.max_frame,
             pending_limit=self.pending_limit,
+            tls_handshake=self.ssl_context is not None,
         )
 
     def close(self) -> None:
@@ -283,7 +376,7 @@ class ConnectionSet:
             self.unregister(connection)
             return
         events = selectors.EVENT_READ
-        if connection.pending_bytes:
+        if connection.wants_write:
             events |= selectors.EVENT_WRITE
         try:
             self._selector.modify(connection.sock, events, connection)

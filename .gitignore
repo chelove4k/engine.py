@@ -7,6 +7,9 @@ venv/
 .mypy_cache/
 .ruff_cache/
 *.log
+# локальные сертификаты для TLS (python -m net.tls --out cert.pem --key key.pem)
+cert.pem
+key.pem
 *.egg-info/
 build/
 dist/

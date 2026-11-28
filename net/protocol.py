@@ -2,7 +2,7 @@
 
 Горячий путь (INPUT / SNAPSHOT / CORRECTION) кодируется только ``struct``:
 никакого JSON, ``pickle`` или исполняемого кода. JSON допустим лишь в
-``EVENT`` и никогда не передаётся в ``eval``.
+``EVENT`` и ``COMMAND`` и никогда не передаётся в ``eval``.
 
 Кадр на проводе::
 
@@ -32,7 +32,9 @@ HEADER = struct.Struct("!BBII")
 HEADER_SIZE = HEADER.size
 
 MAX_EVENT_BYTES = 8 * 1024
+MAX_COMMAND_BYTES = 8 * 1024
 MAX_SPRITE_BYTES = 1024
+MAX_SCENE_PATH_BYTES = 4096
 
 
 class MessageType(IntEnum):
@@ -48,6 +50,8 @@ class MessageType(IntEnum):
     PONG = 10
     ACK = 11
     BYE = 12
+    COMMAND = 13
+    SCENE = 14
 
 
 class FrameFlags(IntFlag):
@@ -73,6 +77,11 @@ class CorrectionReason(IntEnum):
     OWNERSHIP = 3
     RESYNC = 4
     SERVER_STATE = 5
+
+
+class SceneAction(IntEnum):
+    RESET = 0
+    LOAD = 1
 
 
 class ProtocolError(ValueError):
@@ -698,24 +707,35 @@ def decode_correction_message(payload) -> Correction:
     )
 
 
-def encode_event_message(name: str, payload: dict | None = None) -> bytes:
+def _encode_named_json(
+    kind: MessageType,
+    name: str,
+    payload,
+    limit: int,
+    label: str,
+    *,
+    tick: int = 0,
+    seq: int = 0,
+) -> bytes:
     raw = json.dumps(
-        payload or {}, separators=(",", ":"), ensure_ascii=False
+        payload if payload is not None else {},
+        separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
-    if len(raw) > MAX_EVENT_BYTES:
-        raise ProtocolError("Слишком большой EVENT")
+    if len(raw) > limit:
+        raise ProtocolError(f"Слишком большой {label}")
     name_raw = str(name).encode("utf-8")[:255]
     body = bytes((len(name_raw),)) + name_raw + struct.pack("!H", len(raw)) + raw
-    return encode_message(MessageType.EVENT, body=body)
+    return encode_message(kind, tick=tick, seq=seq, body=body)
 
 
-def decode_event_message(payload) -> tuple[str, dict]:
+def _decode_named_json(payload, kind: MessageType, label: str):
     message = decode_message(payload)
-    if message.type is not MessageType.EVENT:
-        raise ProtocolError("Ожидался EVENT")
+    if message.type is not kind:
+        raise ProtocolError(f"Ожидался {label}")
     body = message.body
     if len(body) < 1:
-        raise ProtocolError("Пустой EVENT")
+        raise ProtocolError(f"Пустой {label}")
     name_len = body[0]
     offset = 1
     _need(body, offset, name_len + 2)
@@ -725,14 +745,153 @@ def decode_event_message(payload) -> tuple[str, dict]:
     offset += 2
     _need(body, offset, payload_len)
     try:
-        event_payload = json.loads(
+        decoded = json.loads(
             bytes(body[offset:offset + payload_len]).decode("utf-8")
         )
     except (ValueError, UnicodeDecodeError) as error:
-        raise ProtocolError("Некорректный JSON в EVENT") from error
-    if not isinstance(event_payload, dict):
-        event_payload = {"value": event_payload}
+        raise ProtocolError(f"Некорректный JSON в {label}") from error
+    if not isinstance(decoded, dict):
+        decoded = {"value": decoded}
+    return name, decoded, message
+
+
+def encode_event_message(name: str, payload: dict | None = None) -> bytes:
+    return _encode_named_json(
+        MessageType.EVENT, name, payload, MAX_EVENT_BYTES, "EVENT"
+    )
+
+
+def decode_event_message(payload) -> tuple[str, dict]:
+    name, event_payload, _message = _decode_named_json(
+        payload, MessageType.EVENT, "EVENT"
+    )
     return name, event_payload
+
+
+@dataclass(slots=True)
+class CommandMessage:
+    """Команда клиента, перехваченная сервером."""
+
+    name: str
+    payload: dict
+    tick: int = 0
+    seq: int = 0
+
+
+def encode_command_message(
+    name: str,
+    payload: dict | None = None,
+    *,
+    tick: int = 0,
+    seq: int = 0,
+) -> bytes:
+    """Собирает C→S ``COMMAND``: имя команды и JSON-полезная нагрузка."""
+
+    return _encode_named_json(
+        MessageType.COMMAND,
+        name,
+        payload,
+        MAX_COMMAND_BYTES,
+        "COMMAND",
+        tick=tick,
+        seq=seq,
+    )
+
+
+def decode_command_message(payload) -> CommandMessage:
+    name, command_payload, message = _decode_named_json(
+        payload, MessageType.COMMAND, "COMMAND"
+    )
+    return CommandMessage(
+        name=name,
+        payload=command_payload,
+        tick=message.tick,
+        seq=message.seq,
+    )
+
+
+# --------------------------------------------------------------------------
+# SCENE (смена сцены сервером)
+# --------------------------------------------------------------------------
+
+SCENE_FIXED = struct.Struct("!IBBIIIH")
+
+
+@dataclass(slots=True)
+class SceneChange:
+    """Уведомление клиента о новой сцене.
+
+    Сервер — единственный источник истины, поэтому клиент не переключает
+    сцену сам: он очищает локальное состояние, обновляет ``owner_render_id``
+    и ждёт полный снапшот новой сцены.
+    """
+
+    epoch: int = 0
+    action: int = SceneAction.RESET
+    scene_hash: int = 0
+    scripts_hash: int = 0
+    owner_render_id: int = 0
+    scene: str = ""
+    tick: int = 0
+
+
+def encode_scene_message(change: SceneChange) -> bytes:
+    raw = str(change.scene or "").encode("utf-8")
+    if len(raw) > MAX_SCENE_PATH_BYTES:
+        raise ProtocolError(
+            f"путь сцены длиннее {MAX_SCENE_PATH_BYTES} байт"
+        )
+    body = bytearray(SCENE_FIXED.size)
+    SCENE_FIXED.pack_into(
+        body,
+        0,
+        int(change.epoch) & 0xFFFFFFFF,
+        int(change.action) & 0xFF,
+        0,
+        int(change.scene_hash) & 0xFFFFFFFF,
+        int(change.scripts_hash) & 0xFFFFFFFF,
+        int(change.owner_render_id) & 0xFFFFFFFF,
+        len(raw),
+    )
+    body += raw
+    return encode_message(
+        MessageType.SCENE,
+        tick=int(change.tick) & 0xFFFFFFFF,
+        flags=FrameFlags.RESET,
+        body=bytes(body),
+    )
+
+
+def decode_scene_message(payload) -> SceneChange:
+    message = decode_message(payload)
+    if message.type is not MessageType.SCENE:
+        raise ProtocolError("ожидалось SCENE")
+    _need(message.body, 0, SCENE_FIXED.size)
+    (
+        epoch,
+        action,
+        _flags,
+        scene_hash,
+        scripts_hash,
+        owner_render_id,
+        scene_len,
+    ) = SCENE_FIXED.unpack_from(message.body, 0)
+    if scene_len > MAX_SCENE_PATH_BYTES:
+        raise ProtocolError("слишком длинный путь сцены")
+    offset = SCENE_FIXED.size
+    _need(message.body, offset, scene_len)
+    scene = bytes(message.body[offset:offset + scene_len]).decode(
+        "utf-8", "replace"
+    )
+    return SceneChange(
+        epoch=epoch,
+        action=action,
+        scene_hash=scene_hash,
+        scripts_hash=scripts_hash,
+        owner_render_id=owner_render_id,
+        scene=scene,
+        tick=message.tick,
+    )
 
 
 U32_STRUCT = struct.Struct("!I")

@@ -45,6 +45,11 @@ from radon.visitors import ComplexityVisitor
 # запуска: PYENGINE_SCENE=stress_motion.json (файл лежит в access/scenes).
 SCENE_FILE = os.environ.get("PYENGINE_SCENE") or "scene1.json"
 
+# Сколько ждать подтверждения остановки скриптов перед сменой сцены. Рабочие
+# процессы обрабатывают ``shutdown_all`` на ближайшем проходе (обычно 10 мс),
+# таймаут остаётся страховкой от зависшего воркера.
+SCENE_SHUTDOWN_TIMEOUT = 3.0
+
 
 class Stream:
     INDEX_PREFIX = "__engine_index__"
@@ -103,6 +108,7 @@ class Stream:
 
     def __check_queue(self):
         while True:
+            self.__poll_scene_timeout()
             try:
                 data = self.main_in_stream.get(timeout=0.5)
             except queue.Empty:
@@ -113,6 +119,8 @@ class Stream:
                 continue
 
             try:
+                if self.__handle_pending_scene_message(data):
+                    continue
                 match data.get("command"):
                     case "register":
                         self.__register(data)
@@ -141,14 +149,29 @@ class Stream:
                     case "clear":
                         self.__clear(data)
 
+                    case "scene":
+                        self.__scene_command(data)
+
                     case "stats":
                         self.__stats(data)
 
                     case "net_objects":
                         self.__net_objects(data)
 
+                    case "net_spawn":
+                        self.__net_spawn(data)
+
+                    case "net_despawn":
+                        self.__net_despawn(data)
+
+                    case "net_correction":
+                        self.__net_correction(data)
+
                     case "trigger_tick":
                         self.__evaluate_triggers(data.get("tick"))
+
+                    case "dispatch_event":
+                        self.__dispatch_event(data)
 
             except Exception:
                 traceback.print_exc()
@@ -337,6 +360,363 @@ class Stream:
         except Exception as error:
             traceback.print_exc()
             self.__respond(data, {"error": str(error)})
+
+    def __scene_status(self):
+        """Текущее состояние сцены для консоли."""
+
+        path = getattr(self, "_scene_path", None)
+        with self.object_lock:
+            count = sum(
+                1
+                for object_key, record in self.objects_cache.items()
+                if self.__is_object_record(object_key, record)
+            )
+        return {
+            "scene": str(path) if path is not None else str(self.scene_file),
+            "objects": count,
+            "epoch": int(getattr(self, "_scene_epoch", 0)),
+            "mode": self.net_role,
+            "pending": getattr(self, "_pending_scene", None) is not None,
+        }
+
+    def __resolve_scene_path(self, raw_path):
+        """Приводит путь сцены к файлу, повторяя правила стартовой загрузки."""
+
+        if raw_path is None or raw_path == "":
+            current = getattr(self, "_scene_path", None)
+            if current is not None:
+                return Path(current)
+            raw_path = self.scene_file
+        path = Path(raw_path)
+        if not path.is_absolute():
+            if path.parent == Path("."):
+                # Исторический формат: PYENGINE_SCENE=scene1.json — файл
+                # лежит в access/scenes.
+                path = Path(__file__).parent / "access" / "scenes" / path
+            else:
+                path = resolve_project_path(path)
+        if not path.is_file():
+            raise ValueError(f"Файл сцены не найден: {path}")
+        return path
+
+    def __read_scene_objects(self, path):
+        """Читает и валидирует сцену, не трогая текущий мир.
+
+        Ошибка чтения или формата должна оставить работающую сцену intact,
+        поэтому объекты создаются, но не регистрируются до полной проверки.
+        """
+
+        self.print(f"Чтение сцены {path}")
+        with Path(path).open(encoding="utf-8") as scene_file:
+            scene = json.load(scene_file)
+        if not isinstance(scene, list):
+            raise TypeError("Файл сцены должен содержать JSON-массив объектов")
+
+        dependencies = self.__dependencies()
+        objects = []
+        for index, data in enumerate(scene):
+            try:
+                validate_object_data(data)
+                objects.append(GameObject(data, deps=dependencies))
+            except Exception as error:
+                self.print(f"Объект #{index} не загружен: {error}")
+        return objects
+
+    def __scene_command(self, data):
+        """Консольное управление сценой: ``status``, ``reset``, ``load``."""
+
+        action = str(data.get("action") or "status").lower()
+        try:
+            if action == "status":
+                self.__respond(data, self.__scene_status())
+                return
+            if action not in {"reset", "load"}:
+                raise ValueError(
+                    "scene: неизвестное действие (status, reset, load)"
+                )
+            # Клиентский Stream не управляет сценой сам: сервер присылает
+            # SCENE, и рендерер просит локальный Stream перечитать ту же сцену
+            # с флагом remote.  Прямая команда из консоли клиента запрещена,
+            # иначе клиент разошёлся бы с сервером.
+            if self.net_role == "client" and not data.get("remote"):
+                raise ValueError(
+                    "В сети сменой сцены управляет сервер"
+                )
+            # Сервер выдал новый owner-слот вместе со SCENE.  Обновляем его до
+            # чтения сцены: от него зависит, какие предсказываемые скрипты
+            # нового мира вообще будут запущены.
+            if data.get("remote"):
+                try:
+                    self._net_owner_render_id = int(
+                        data.get("owner_render_id") or 0
+                    )
+                except (TypeError, ValueError):
+                    self._net_owner_render_id = 0
+            if getattr(self, "_pending_scene", None) is not None:
+                raise ValueError("Смена сцены уже выполняется")
+
+            if action == "reset":
+                path = self.__resolve_scene_path(None)
+            else:
+                raw_path = data.get("path")
+                if not isinstance(raw_path, str) or not raw_path:
+                    raise ValueError("scene load: укажите путь к файлу сцены")
+                path = self.__resolve_scene_path(raw_path)
+
+            objects = self.__read_scene_objects(path)
+            self.__begin_scene_switch(path, objects, data)
+        except (TypeError, ValueError) as error:
+            self.__respond(data, {"error": str(error)})
+        except Exception as error:
+            traceback.print_exc()
+            self.__respond(data, {"error": str(error)})
+
+    def __begin_scene_switch(self, path, objects, data):
+        """Останавливает старые скрипты и ждёт их подтверждения.
+
+        Удалять объекты сразу нельзя: рабочий процесс мог быть в середине
+        ``step()`` и после очистки зарегистрировать объект старой сцены.
+        Команда ``shutdown_all`` обрабатывается на ближайшем проходе, а ответ
+        ``scene_ready`` приходит в ``main_in_stream`` уже после всех запросов
+        этого скрипта.  Поэтому финализация после всех подтверждений
+        гарантирует, что старые скрипты больше не выполняются.
+        """
+
+        self._scene_token = int(getattr(self, "_scene_token", 0)) + 1
+        token = self._scene_token
+        self._pending_scene = {
+            "path": Path(path),
+            "objects": objects,
+            "data": data,
+            "token": token,
+            "action": str(data.get("action") or "reset").lower(),
+        }
+        self._scene_acked = set()
+        self._scene_total = 0
+
+        waiting = 0
+        worker_queues = list(getattr(self, "worker_queues", ()) or ())
+        ready = getattr(self, "worker_ready", None)
+        for worker_id, worker_queue in enumerate(worker_queues):
+            if ready is not None:
+                try:
+                    if not ready[worker_id]:
+                        continue
+                except (IndexError, TypeError):
+                    pass
+            try:
+                worker_queue.put({
+                    "proc_id": worker_id,
+                    "command": "shutdown_all",
+                    "token": token,
+                })
+                waiting += 1
+            except (EOFError, BrokenPipeError, OSError, ValueError):
+                continue
+
+        self._scene_total = waiting
+        if waiting == 0:
+            self.__finalize_scene()
+            return
+        self._scene_deadline = time.monotonic() + SCENE_SHUTDOWN_TIMEOUT
+
+    def __scene_ready(self, data):
+        """Учитывает подтверждение остановки от скриптового процесса."""
+
+        pending = getattr(self, "_pending_scene", None)
+        if pending is None:
+            return
+        if data.get("token") != pending.get("token"):
+            return
+        worker_id = data.get("worker_id")
+        acked = getattr(self, "_scene_acked", set())
+        if worker_id in acked:
+            return
+        acked.add(worker_id)
+        self._scene_acked = acked
+        if len(acked) >= getattr(self, "_scene_total", 0):
+            self.__finalize_scene()
+
+    def __poll_scene_timeout(self):
+        """Страховка от воркера, который не подтвердил остановку."""
+
+        pending = getattr(self, "_pending_scene", None)
+        if pending is None:
+            return
+        deadline = getattr(self, "_scene_deadline", None)
+        if deadline is None or time.monotonic() < deadline:
+            return
+        self.print(
+            "Скриптовые процессы не подтвердили остановку, "
+            "сцена переключается принудительно"
+        )
+        self.__finalize_scene()
+
+    def __handle_pending_scene_message(self, data):
+        """Отсекает команды старых скриптов, пока идёт смена сцены.
+
+        Запросы, ожидающие ответ, получают ошибку: иначе шаг скрипта навсегда
+        завис бы на ожидании ответа и не смог бы обработать ``shutdown_all``.
+        """
+
+        command = data.get("command")
+        if command == "scene_ready":
+            self.__scene_ready(data)
+            return True
+        pending = getattr(self, "_pending_scene", None)
+        if pending is None:
+            return False
+        if command == "scene":
+            self.__respond(data, {"error": "Смена сцены уже выполняется"})
+            return True
+        self.__respond(
+            data, {"error": "Сцена перезагружается, запрос отклонён"}
+        )
+        return True
+
+    def __clear_all_objects(self):
+        """Удаляет все объекты и состояние старой сцены."""
+
+        with self.object_lock:
+            object_keys = [
+                object_key
+                for object_key, record in self.objects_cache.items()
+                if self.__is_object_record(object_key, record)
+            ]
+
+        for object_key in object_keys:
+            record = self.objects_cache.get(object_key)
+            generation = (
+                record.get("_generation")
+                if isinstance(record, dict) else None
+            )
+            self.__remove({"id": object_key, "generation": generation})
+
+        # Убираем возможные осиротевшие индексные ключи (class/name/type/
+        # render_id).  Полный сброс реестра не должен оставлять ссылок на
+        # удалённые объекты.
+        with self.object_lock:
+            for key in list(self.objects_cache):
+                if (isinstance(key, tuple) and key
+                        and key[0] == self.INDEX_PREFIX):
+                    self.objects_cache.pop(key, None)
+
+        # Полный сброс рендерера: убирает спрайты, кэши, камеру и
+        # триггер-зоны, даже если отдельные remove не дошли.
+        stream = getattr(self, "render_in_stream", None)
+        if stream is not None:
+            try:
+                stream.put({"command": "clear"})
+            except (EOFError, BrokenPipeError, OSError, ValueError):
+                pass
+
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted is not None:
+            predicted.clear()
+
+        triggers = getattr(self, "_triggers", None)
+        if triggers is not None:
+            triggers.clear()
+        contacts = getattr(self, "_trigger_contacts", None)
+        if contacts is not None:
+            contacts.clear()
+        self._last_trigger_tick = None
+
+        # Живых объектов больше нет, поэтому все выделенные слоты снова
+        # свободны.  Поколения не сбрасываем: старые ссылки на render_id
+        # должны оставаться недействительными.
+        try:
+            self.__ensure_id_state()
+            self._free_render_ids = deque(range(self._next_render_id))
+        except Exception:
+            traceback.print_exc()
+
+        return len(object_keys)
+
+    def __send_to_workers(self, message):
+        """Кладёт сообщение в очередь каждого скриптового процесса."""
+
+        for worker_id, worker_queue in enumerate(
+            getattr(self, "worker_queues", ()) or ()
+        ):
+            payload = dict(message)
+            payload["proc_id"] = worker_id
+            try:
+                worker_queue.put(payload)
+            except (EOFError, BrokenPipeError, OSError, ValueError):
+                continue
+
+    def __broadcast_net_owner(self):
+        """Сообщает воркерам актуальный owner-слот клиента.
+
+        Воркеры не перезапускаются при смене сцены, поэтому их ``ScriptNet``
+        нужно обновить вручную.  Сообщение кладётся прямо в очередь воркера:
+        оно окажется раньше ``add_script`` новой сцены, который пройдёт через
+        ``main_in_stream`` на следующем проходе.
+        """
+
+        self.__send_to_workers({
+            "command": "set_net_owner",
+            "owner_render_id": int(
+                getattr(self, "_net_owner_render_id", 0) or 0
+            ),
+        })
+
+    def __dispatch_event(self, data):
+        """Раздаёт прикладное событие скриптам.
+
+        Событие приходит из рендерера: локальный ``self.Net.send_event`` или
+        серверный ``EVENT``, который уже прошёл по сети.  Служебные ``audio.*``
+        и ``engine.*`` рендерер обрабатывает сам и сюда не отправляет.
+        """
+
+        name = data.get("name")
+        if not isinstance(name, str) or not name:
+            return
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            payload = {} if payload is None else {"value": payload}
+        self.__send_to_workers({
+            "command": "dispatch_event",
+            "name": name,
+            "payload": payload,
+        })
+
+    def __finalize_scene(self):
+        """Удаляет старую сцену и регистрирует заранее прочитанную новую."""
+
+        pending = getattr(self, "_pending_scene", None)
+        if pending is None:
+            return
+        self._pending_scene = None
+        self._scene_deadline = None
+        self._scene_acked = set()
+        self._scene_total = 0
+
+        path = pending["path"]
+        objects = pending["objects"]
+        data = pending["data"]
+        try:
+            self.__clear_all_objects()
+            self.__register_scene_objects(objects)
+        except Exception as error:
+            traceback.print_exc()
+            self.__respond(data, {"error": str(error)})
+            return
+
+        # Скриптовые процессы пережили смену сцены, но owner-слот у них
+        # старый.  Новые предсказываемые скрипты должны увидеть актуальный
+        # render_id до того, как к ним придёт add_script.
+        self.__broadcast_net_owner()
+        self._scene_path = path
+        self._scene_epoch = int(getattr(self, "_scene_epoch", 0)) + 1
+        self.print(f"Сцена загружена: {path} ({len(objects)} объектов)")
+        self.__respond(data, {
+            "scene": str(path),
+            "objects": len(objects),
+            "epoch": self._scene_epoch,
+            "action": pending.get("action"),
+        })
 
     def __net_objects(self, data):
         """Объекты с ``scripting.network`` для сетевого режима.
@@ -606,9 +986,32 @@ class Stream:
             0, capacity - self._next_render_id
         )
 
-    def __allocate_render_id(self, capacity):
+    def __render_id_in_use(self, render_id):
+        key = (self.INDEX_PREFIX, "render_id", int(render_id))
+        return self.objects_cache.get(key) is not None
+
+    def __allocate_render_id(self, capacity, forced_render_id=None):
         self.__ensure_id_state()
-        if self._free_render_ids:
+        if forced_render_id is not None:
+            # Клиент-владелец предсказывает объект, созданный сервером, и
+            # должен использовать выданный сервером ``render_id``.  Иначе
+            # снапшоты, заявки и коррекции говорили бы о разных слотах.
+            render_id = int(forced_render_id)
+            if render_id < 0 or render_id >= capacity:
+                raise ValueError(
+                    f"render_id {render_id} вне диапазона общего кэша"
+                )
+            if self.__render_id_in_use(render_id):
+                raise ValueError(
+                    f"render_id {render_id} уже занят локальным объектом"
+                )
+            try:
+                self._free_render_ids.remove(render_id)
+            except ValueError:
+                pass
+            if render_id >= self._next_render_id:
+                self._next_render_id = render_id + 1
+        elif self._free_render_ids:
             render_id = self._free_render_ids.popleft()
         else:
             if self._next_render_id >= capacity:
@@ -623,7 +1026,14 @@ class Stream:
         self._render_generations[render_id] = generation
         return render_id, generation
 
-    def __register_one(self, object_key, object, check_duplicate=True, state=None):
+    def __register_one(
+        self,
+        object_key,
+        object,
+        check_duplicate=True,
+        state=None,
+        forced_render_id=None,
+    ):
         dict_data = object["dict_data"]
 
         if check_duplicate and self.objects_cache.get(object_key) is not None:
@@ -631,7 +1041,9 @@ class Stream:
                 f"Объект с id {object_key!r} уже зарегистрирован"
             )
         capacity = min(self.visual_cache.capacity, self.id_cache.capacity)
-        render_id, generation = self.__allocate_render_id(capacity)
+        render_id, generation = self.__allocate_render_id(
+            capacity, forced_render_id=forced_render_id
+        )
 
         numeric_object_id = self._next_object_id
         self._next_object_id += 1
@@ -758,6 +1170,47 @@ class Stream:
         except (EOFError, OSError, ValueError):
             pass
 
+    def __publish_trigger_zone(self, trigger) -> None:
+        """Отправляет рендереру геометрию зоны для оверлея.
+
+        Триггер-объект не имеет визуальной части, поэтому в общий поток
+        ``add`` он не попадает.  Отдельная команда позволяет показать зону в
+        оверлее, не создавая спрайт.
+        """
+
+        stream = getattr(self, "render_in_stream", None)
+        if stream is None:
+            return
+        try:
+            stream.put({
+                "command": "trigger_add",
+                "render_id": int(trigger["render_id"]),
+                "points": trigger["world"],
+                "name": trigger["name"],
+                "class": trigger["class"],
+                "type": trigger["type"],
+                "activates": {
+                    key: list(values)
+                    for key, values in trigger["activates"].items()
+                },
+            })
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            pass
+
+    def __publish_trigger_removal(self, render_id) -> None:
+        """Убирает зону из оверлея рендерера."""
+
+        stream = getattr(self, "render_in_stream", None)
+        if stream is None:
+            return
+        try:
+            stream.put({
+                "command": "trigger_remove",
+                "render_id": int(render_id),
+            })
+        except (EOFError, BrokenPipeError, OSError, ValueError):
+            pass
+
     def __remember_trigger(self, render_id, object_key, generation,
                            identity, trigger) -> None:
         """Сохраняет нормализованную триггер-зону в реестре Stream."""
@@ -768,7 +1221,7 @@ class Stream:
             self._triggers = {}
             self._trigger_contacts = {}
             self._last_trigger_tick = None
-        self._triggers[int(render_id)] = {
+        record = {
             "render_id": int(render_id),
             "object_key": object_key,
             "generation": int(generation),
@@ -779,6 +1232,8 @@ class Stream:
             "world": world,
             "bounds": polygon_bounds(world) if world else None,
         }
+        self._triggers[int(render_id)] = record
+        self.__publish_trigger_zone(record)
 
     def __trigger_targets(self):
         """Снимок визуальных объектов, которые могут активировать триггер."""
@@ -963,6 +1418,8 @@ class Stream:
         contacts = getattr(self, "_trigger_contacts", {})
         trigger = triggers.pop(int(render_id), None)
         previous = contacts.pop(int(render_id), None)
+        if trigger is not None:
+            self.__publish_trigger_removal(render_id)
         if trigger is None or not previous:
             return
         tick = getattr(self, "_last_trigger_tick", 0) or 0
@@ -1067,6 +1524,155 @@ class Stream:
 
         if request_id is not None:
             self.main_out_stream.put({request_id: payload})
+
+    def __net_spawn(self, data):
+        """Создаёт на клиенте объект, предсказанный по серверному определению.
+
+        Сервер уже закрепил за игроком динамический объект и сообщил его
+        ``render_id``.  Клиент создаёт тот же объект локально с этим же
+        слотом, иначе снапшоты и заявки относились бы к разным id.  Скрипты
+        объекта запускаются по общей проверке ``prediction=owner``.
+        """
+
+        request_id = data.get("request_id")
+        items = data.get("objects")
+        results = []
+        if not isinstance(items, list):
+            items = []
+        for index, item in enumerate(items):
+            try:
+                results.append(self.__register_net_object(item))
+            except Exception as error:
+                traceback.print_exc()
+                self.print(
+                    f"Сетевой объект #{index} не создан: {error}"
+                )
+                results.append({"error": str(error)})
+                # Рендерер уже пометил объект предсказываемым.  Если локальный
+                # слот занят, предсказание невозможно: снимаем метку, чтобы
+                # снапшоты снова управляли этим render_id.
+                render = getattr(self, "render_in_stream", None)
+                if render is not None and isinstance(item, dict):
+                    try:
+                        render.put({
+                            "command": "net_spawn_failed",
+                            "render_id": item.get("render_id"),
+                        })
+                    except (EOFError, BrokenPipeError, OSError, ValueError):
+                        pass
+        if request_id is not None:
+            self.main_out_stream.put({request_id: {"objects": results}})
+
+    def __register_net_object(self, item):
+        if not isinstance(item, dict):
+            raise ValueError("Описание сетевого объекта должно быть словарём")
+        try:
+            render_id = int(item.get("render_id") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("render_id должен быть целым числом") from None
+        if render_id <= 0:
+            raise ValueError("render_id должен быть положительным")
+        object_data = item.get("data")
+        if not isinstance(object_data, dict):
+            raise ValueError("Сетевое событие не содержит описание объекта")
+
+        dependencies = self.__dependencies()
+        with self.object_lock:
+            self.__ensure_id_state()
+            game_object = GameObject(object_data, deps=dependencies)
+            object_key_hint = item.get("object_key")
+            if object_key_hint:
+                game_object.__dict__["_id"] = str(object_key_hint)
+            object_key, cached_object = self.__prepare_registration(
+                game_object._registration_record()
+            )
+            if self.objects_cache.get(object_key) is not None:
+                raise ValueError(
+                    f"Объект с id {object_key!r} уже зарегистрирован"
+                )
+            predicted = getattr(self, "_net_predicted_ids", None)
+            if predicted is None:
+                predicted = set()
+                self._net_predicted_ids = predicted
+            predicted.add(render_id)
+            try:
+                result = self.__register_one(
+                    object_key,
+                    cached_object,
+                    forced_render_id=render_id,
+                )
+            except Exception:
+                predicted.discard(render_id)
+                raise
+
+        object_id, assigned_id, generation = (
+            GameObject._parse_registration_response(result, object_key)
+        )
+        game_object._apply_registration(
+            object_id, assigned_id, generation
+        )
+        game_object._publish_registration()
+        return {
+            "render_id": assigned_id,
+            "generation": generation,
+        }
+
+    def __net_despawn(self, data):
+        """Удаляет локальную копию предсказанного объекта."""
+
+        try:
+            render_id = int(data.get("render_id") or 0)
+        except (TypeError, ValueError):
+            return
+        if render_id <= 0:
+            return
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted is not None:
+            predicted.discard(render_id)
+        with self.object_lock:
+            object_key = self.objects_cache.get(
+                (self.INDEX_PREFIX, "render_id", render_id)
+            )
+            record = (
+                self.objects_cache.get(object_key)
+                if object_key is not None else None
+            )
+        if object_key is None or not isinstance(record, dict):
+            return
+        self.__remove({
+            "id": object_key,
+            "generation": record.get("_generation"),
+        })
+
+    def __net_correction(self, data):
+        """Принимает истинное состояние предсказанного объекта с сервера.
+
+        Перемотки симуляции нет: скрипт на следующем тике прочитает позицию
+        из ``VisualCache`` и продолжит с неё.  Видимую разницу рендер гасит
+        через ``CorrectionBuffer``.  Запись сюда обязательна: иначе локальное
+        предсказание навсегда остаётся сдвинутым относительно сервера, и тот
+        присылает коррекцию на каждый кадр.
+        """
+
+        try:
+            render_id = int(data.get("render_id") or 0)
+        except (TypeError, ValueError):
+            return
+        if render_id <= 0 or render_id >= self.visual_cache.capacity:
+            return
+        try:
+            state = self.engine_state.get_many(0, ("time", "tick"))
+            self.visual_cache.set_many(render_id, {
+                "x": float(data.get("x", 0.0)),
+                "y": float(data.get("y", 0.0)),
+                "sim_time": float(state["time"]),
+                "tick": int(state["tick"]),
+                "rotation": float(data.get("rotation", 0.0)),
+                "scale": float(data.get("scale", 1.0)),
+                "alpha": float(data.get("alpha", 1.0)),
+            })
+        except (TypeError, ValueError, KeyError, IndexError, OSError) as error:
+            self.print(f"коррекция {render_id} не применена: {error}")
 
     def __register_scene_objects(self, objects):
         """Зарегистрировать объекты сцены напрямую в локальном реестре.
@@ -1202,7 +1808,10 @@ class Stream:
                 owner_id = int(
                     getattr(self, "_net_owner_render_id", 0) or 0
                 )
-                return owner_id != 0 and render_id == owner_id
+                predicted = getattr(self, "_net_predicted_ids", ())
+                return render_id != 0 and (
+                    render_id == owner_id or render_id in predicted
+                )
             # Репликацию, ввод и серверную логику исполняет сервер.
             return False
 
@@ -1354,6 +1963,9 @@ class Stream:
                     self.camera_target_cache.set(-1)
 
         if object is not None:
+            predicted = getattr(self, "_net_predicted_ids", None)
+            if predicted is not None:
+                predicted.discard(render_id)
             self.__forget_trigger(render_id)
             self.__publish_net_removal(render_id, object)
             self.__bump_object_generation()
@@ -1400,6 +2012,12 @@ class Stream:
                     self.camera_state,
                     True,
                     self.net_executed_tick,
+                    self.net_script_events,
+                    self.net_role,
+                    self.net_player_id,
+                    self._net_owner_render_id,
+                    self.net_max_players,
+                    getattr(self, "net_object_events", None),
                 ),
                 daemon=True,
             )
@@ -1508,6 +2126,9 @@ class Stream:
         net_object_events=None,
         net_role="solo",
         net_owner_render_id=0,
+        net_script_events=None,
+        net_player_id=None,
+        net_max_players=0,
     ):
         self.render_in_stream = render_in_stream
         self.change_in_stream = change_in_stream
@@ -1525,6 +2146,17 @@ class Stream:
         # предсказание, а не чужие реплицируемые объекты.
         self.net_role = str(net_role or "solo").lower()
         self._net_owner_render_id = int(net_owner_render_id or 0)
+        # render_id объектов, созданных сервером через ``spawn_for``, которые
+        # этот клиент предсказывает локально.  Хранится отдельно от owner-слота
+        # игрока: динамических объектов может быть несколько.
+        self._net_predicted_ids = set()
+        # Серверные события скриптов: очередь читает EngineWorld.  В одиночной
+        # игре и на клиенте события идут напрямую в render_in_stream.
+        self.net_script_events = net_script_events
+        self.net_player_id = (
+            None if net_player_id is None else int(net_player_id)
+        )
+        self.net_max_players = int(net_max_players or 0)
         self.scene_file = scene_file or SCENE_FILE
         # Триггеры оценивает только серверный процесс (и одиночная игра).
         # Клиент получает уже готовые события от сервера.
@@ -1600,9 +2232,15 @@ class Stream:
 
         self._script_complexity_cache = {}
 
-        self.__start_scripter_runners()
-
-        threading.Thread(target=self.__check_queue, daemon=True).start()
+        # Состояние смены сцены инициализируется до запуска потока очереди:
+        # первая же команда ``scene`` не должна увидеть отсутствующие поля.
+        self._scene_epoch = 0
+        self._scene_path = None
+        self._pending_scene = None
+        self._scene_acked = set()
+        self._scene_total = 0
+        self._scene_deadline = None
+        self._scene_token = 0
 
         scene_path = Path(self.scene_file)
         if not scene_path.is_absolute():
@@ -1614,6 +2252,12 @@ class Stream:
                 # Полный или относительный путь от каталога движка — так
                 # сервер может запускать сцены из любого места.
                 scene_path = resolve_project_path(scene_path)
+        self._scene_path = scene_path
+
+        self.__start_scripter_runners()
+
+        threading.Thread(target=self.__check_queue, daemon=True).start()
+
         try:
             self.__init_scene_objects(scene_path)
             while True:

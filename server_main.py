@@ -169,6 +169,9 @@ class Runtime:
         # Динамически созданные сетевые объекты: Stream кладёт сюда событие
         # при регистрации, GameServer добавляет render_id в снапшоты.
         self.net_object_events = multiprocessing.Queue()
+        # События серверных скриптов: EngineWorld читает их и рассылает
+        # клиентам через GameServer.broadcast_event.
+        self.net_script_events = multiprocessing.Queue()
 
         scene = scene_file or os.environ.get("PYENGINE_SCENE") or "scene1.json"
         self.scene_file = scene
@@ -203,6 +206,7 @@ class Runtime:
             ),
             kwargs={
                 "net_object_events": self.net_object_events,
+                "net_script_events": self.net_script_events,
                 # Headless-сервер не исполняет клиентские (локальные) скрипты:
                 # только объекты с ``scripting.network``.
                 "net_role": "server",
@@ -211,6 +215,10 @@ class Runtime:
         )
         self.world_visual = VisualCache(*self.visual_data)
         self._request_counter = 0
+        # Ответы Stream приходят в одну очередь. Консоль, контроллер сцены и
+        # отладочные команды могут спрашивать параллельно, поэтому запросы
+        # сериализуются, иначе один поток съел бы ответ другого.
+        self._request_lock = threading.Lock()
 
     def start(self) -> None:
         self.stream_process.start()
@@ -219,20 +227,23 @@ class Runtime:
         self.main_in.put(payload)
 
     def request(self, payload: dict, timeout: float = 2.0):
-        self._request_counter += 1
-        request_id = f"srv:{os.getpid()}:{self._request_counter}"
-        message = dict(payload)
-        message["request_id"] = request_id
-        self.main_in.put(message)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                reply = self.main_out.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if isinstance(reply, dict) and request_id in reply:
-                return reply[request_id]
-        raise TimeoutError(f"Stream не ответил на {payload.get('command')!r}")
+        with self._request_lock:
+            self._request_counter += 1
+            request_id = f"srv:{os.getpid()}:{self._request_counter}"
+            message = dict(payload)
+            message["request_id"] = request_id
+            self.main_in.put(message)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    reply = self.main_out.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if isinstance(reply, dict) and request_id in reply:
+                    return reply[request_id]
+            raise TimeoutError(
+                f"Stream не ответил на {payload.get('command')!r}"
+            )
 
     def net_objects(self):
         payload = self.request({"command": "net_objects"})
@@ -261,14 +272,106 @@ class Runtime:
             pass
 
 
+class SceneController:
+    """Серверная смена сцены: Stream перечитывает файл, мир пересобирается.
+
+    Контроллер живёт вне серверного цикла.  Сначала он приостанавливает тик и
+    просит процесс ``Stream`` загрузить сцену; после ответа пересчитывает
+    сетевые роли и отдаёт готовый результат в серверный поток через
+    ``GameServer.submit``.  Поэтому сокеты и сессии всегда трогает только
+    серверный цикл.
+    """
+
+    def __init__(self, runtime: Runtime):
+        self.runtime = runtime
+        self.server = None
+        self._lock = threading.Lock()
+
+    def attach(self, server) -> None:
+        self.server = server
+
+    def switch(self, action: str, path: str | None = None):
+        if self.server is None:
+            return False, "сервер ещё не запущен"
+        if not self._lock.acquire(blocking=False):
+            return False, "смена сцены уже выполняется"
+        try:
+            action = str(action or "reset").lower()
+            if action == "switch":
+                action = "load"
+            if action not in {"reset", "load"}:
+                return False, "scene: неизвестное действие"
+            payload = {"command": "scene", "action": action}
+            if action == "load":
+                if not path:
+                    return False, "scene load: укажите путь к файлу сцены"
+                payload["path"] = path
+
+            self.server.begin_scene_switch()
+            try:
+                reply = self.runtime.request(payload, timeout=30.0)
+            except TimeoutError as error:
+                self.server.cancel_scene_switch()
+                return False, str(error)
+            except Exception as error:
+                self.server.cancel_scene_switch()
+                return False, str(error)
+            if not isinstance(reply, dict):
+                self.server.cancel_scene_switch()
+                return False, f"некорректный ответ Stream: {reply!r}"
+            if "error" in reply:
+                self.server.cancel_scene_switch()
+                return False, str(reply["error"])
+
+            try:
+                objects = self.runtime.net_objects()
+            except Exception as error:
+                self.server.cancel_scene_switch()
+                return False, f"не удалось прочитать сетевые роли: {error}"
+
+            owners: list[int] = []
+            replicated: list[int] = []
+            for item in objects:
+                if not isinstance(item, dict) or not item.get("has_visual"):
+                    continue
+                role = parse_network_directives(item.get("network"))
+                if role.owner:
+                    owners.append(int(item["render_id"]))
+                if role.replicated:
+                    replicated.append(int(item["render_id"]))
+
+            scene = str(reply.get("scene") or self.runtime.scene_file)
+            try:
+                scene_hash, scripts_hash = compute_hashes(scene)
+            except Exception as error:
+                self.server.cancel_scene_switch()
+                return False, f"не удалось пересчитать хеши сцены: {error}"
+
+            epoch = int(reply.get("epoch") or 0)
+            self.server.submit(lambda: self.server.apply_scene(
+                scene_hash=scene_hash,
+                scripts_hash=scripts_hash,
+                epoch=epoch,
+                scene=scene,
+                action=action,
+                owner_slots=owners,
+                replicated_ids=replicated,
+            ))
+            return True, scene
+        finally:
+            self._lock.release()
+
+
 class ServerConsole:
     """Команды отладки сервера (см. NETWORK_ARCHITECTURE.md, раздел 19)."""
 
-    def __init__(self, runtime: Runtime, server, world, stop_event):
+    def __init__(self, runtime: Runtime, server, world, stop_event,
+                 scene_controller=None):
         self.runtime = runtime
         self.server = server
         self.world = world
         self.stop_event = stop_event
+        self.scene_controller = scene_controller
         self.debug_objects: dict[int, dict] = {}
         self.debug_counter = 0
 
@@ -330,14 +433,58 @@ class ServerConsole:
         elif command == "script_stop":
             if argument.isdigit():
                 self._stop_debug_script(int(argument))
+        elif command == "scene":
+            self._scene_command(argument, rest)
         elif command in {"help", "?"}:
             print(
                 "script <path> [json] | scripts | script_stop <object_id> | "
                 "players | kick <id> [reason] | anticheat [log|kick] | "
-                "netstat | resync <id> | stop"
+                "scene status|reset|load <path> | netstat | resync <id> | stop"
             )
         else:
             print(f"неизвестная команда: {command}")
+
+    def _scene_command(self, action: str, rest: str) -> None:
+        action = (action or "status").lower()
+        if action == "switch":
+            action = "load"
+        if action not in {"status", "reset", "load"}:
+            print(
+                "использование: scene status | scene reset | "
+                "scene load <path>"
+            )
+            return
+        if action == "status":
+            try:
+                reply = self.runtime.request(
+                    {"command": "scene", "action": "status"}, timeout=2.0
+                )
+            except TimeoutError as error:
+                print(f"ошибка scene: {error}")
+                return
+            if not isinstance(reply, dict) or "error" in (reply or {}):
+                print(f"ошибка scene: {reply!r}")
+                return
+            print(
+                f"сцена: {reply.get('scene', '?')}, "
+                f"объектов: {reply.get('objects', 0)}, "
+                f"поколение: {reply.get('epoch', 0)}, "
+                f"клиентов: {len(self.server.by_id)}"
+            )
+            return
+        if action == "load" and not rest:
+            print("использование: scene load <path>")
+            return
+        if self.scene_controller is None:
+            print("смена сцены недоступна")
+            return
+        ok, info = self.scene_controller.switch(
+            action, rest if action == "load" else None
+        )
+        if ok:
+            print(f"сцена загружена: {info}")
+        else:
+            print(f"ошибка scene: {info}")
 
     def _print_players(self) -> None:
         stats = self.server.stats()
@@ -450,24 +597,83 @@ class ServerConsole:
         print(f"остановлен {info['name']}")
 
 
+def _expected_network_object_count(scene_file) -> int | None:
+    """Сколько объектов сцена объявляет с ``scripting.network``.
+
+    ``None`` — файл не прочитался: тогда точное число неизвестно и достаточно
+    дождаться, пока реестр перестанет расти.
+    """
+
+    try:
+        path = scene_file_path(scene_file)
+        with path.open(encoding="utf-8") as scene_handle:
+            scene = json.load(scene_handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(scene, list):
+        return None
+    count = 0
+    for item in scene:
+        if not isinstance(item, dict):
+            continue
+        scripting = item.get("scripting")
+        if isinstance(scripting, dict) and isinstance(
+            scripting.get("network"), dict
+        ):
+            count += 1
+    return count
+
+
 def _wait_scene(runtime: Runtime, timeout: float = 30.0) -> list[dict]:
-    """Ждёт регистрации сцены и возвращает объекты с сетевыми ролями."""
+    """Ждёт полной регистрации сцены и возвращает объекты с сетевыми ролями.
+
+    Реестр заполняется объект за объектом, а поток очереди уже отвечает на
+    запросы.  Поэтому ``stats`` и ``net_objects`` легко расходятся: счётчик
+    объектов уже итоговый, а список сетевых ролей ещё пуст или неполон.
+    Возвращать такой срез нельзя: ``render_id`` владельцев и список
+    реплицируемых объектов берутся отсюда один раз при старте, и потерянный
+    слот игрока больше никогда не восстановится.
+
+    Сначала читаем ``stats`` (он растёт по мере регистрации), затем
+    ``net_objects``: прочитанный после итогового счётчика список уже полон.
+    Ждём объявленного в файле сцены числа сетевых объектов; если файл не
+    прочитался, довольствуемся тем, что реестр перестал расти.
+    """
 
     deadline = time.monotonic() + timeout
+    expected = _expected_network_object_count(runtime.scene_file)
+    last_total = -1
+    stable_since = None
     while time.monotonic() < deadline:
         if not runtime.worker_ready[0]:
             time.sleep(0.05)
             continue
         try:
-            objects = runtime.net_objects()
-            if objects:
-                return objects
             stats = runtime.request({"command": "stats"}, timeout=0.5)
-            if isinstance(stats, dict) and stats.get("objects", 0) > 0:
-                return objects
+            objects = runtime.net_objects()
         except TimeoutError:
-            pass
-        time.sleep(0.05)
+            time.sleep(0.005)
+            continue
+        total = 0
+        if isinstance(stats, dict):
+            try:
+                total = int(stats.get("objects", 0) or 0)
+            except (TypeError, ValueError):
+                total = 0
+        if total > 0 and expected is not None and len(objects) >= expected:
+            return objects
+        if total != last_total:
+            last_total = total
+            stable_since = time.monotonic()
+            continue
+        if (
+            total > 0
+            and stable_since is not None
+            and time.monotonic() - stable_since >= 0.5
+        ):
+            # Реестр перестал расти: часть объектов сцены не загрузилась.
+            return objects
+        time.sleep(0.005)
     raise TimeoutError("Сцена не зарегистрировалась за отведённое время")
 
 
@@ -480,11 +686,39 @@ def main(argv=None) -> int:
     parser.add_argument("--max-players", type=int, default=DEFAULT_MAX_PLAYERS)
     parser.add_argument("--token", default="")
     parser.add_argument("--anticheat", choices=("log", "kick"), default="log")
+    parser.add_argument(
+        "--aoi-radius", type=float, default=None,
+        help="радиус зоны интереса в единицах мира; 0 — слать всё (по умолчанию "
+             "AOI_RADIUS из net/config.py)",
+    )
+    parser.add_argument(
+        "--ssl-cert", default=None,
+        help="PEM-сертификат для TLS; вместе с --ssl-key включает шифрование",
+    )
+    parser.add_argument(
+        "--ssl-key", default=None,
+        help="PEM-ключ сертификата (по умолчанию ищется рядом с --ssl-cert)",
+    )
     parser.add_argument("--no-console", action="store_true")
     args = parser.parse_args(argv)
 
     if args.scene:
         os.environ["PYENGINE_SCENE"] = args.scene
+
+    # TLS проверяем до запуска процессов: иначе опечатка в пути к сертификату
+    # всплывает только после инициализации сцены и оставляет обрывки процессов.
+    ssl_context = None
+    if args.ssl_cert:
+        from net.tls import create_server_context
+
+        keyfile = args.ssl_key or args.ssl_cert
+        for label, path in (("сертификат", args.ssl_cert), ("ключ", keyfile)):
+            if not os.path.isfile(path):
+                parser.error(f"TLS: {label} не найден: {path}")
+        try:
+            ssl_context = create_server_context(args.ssl_cert, keyfile)
+        except (OSError, ValueError) as error:
+            parser.error(f"не удалось загрузить TLS-сертификат: {error}")
 
     runtime = Runtime(args.scene)
     server = None
@@ -512,6 +746,7 @@ def main(argv=None) -> int:
             replicated_ids=replicated,
             executed_tick=executed_tick,
             network_events=runtime.net_object_events,
+            script_events=runtime.net_script_events,
         )
         runtime.worker_queues[0].put({
             "proc_id": 0,
@@ -521,6 +756,10 @@ def main(argv=None) -> int:
 
         from net.server import GameServer
 
+        scene_controller = SceneController(runtime)
+        aoi_radius = (
+            None if args.aoi_radius is None else max(0.0, float(args.aoi_radius))
+        )
         server = GameServer(
             args.host,
             args.port,
@@ -531,7 +770,14 @@ def main(argv=None) -> int:
             scripts_hash=runtime.scripts_hash,
             token=args.token,
             verbose=True,
+            scene_controller=scene_controller.switch,
+            ssl_context=ssl_context,
+            **({} if aoi_radius is None else {"aoi_radius": aoi_radius}),
         )
+        scene_controller.attach(server)
+        # События скриптов рассылает именно сервер: у него есть сессии.
+        world.event_sink = server.broadcast_event
+        world.targeted_event_sink = server.send_event_to
         print(
             f"[NET] сцена {runtime.scene_file}: "
             f"owner={owners}, replicated={replicated}",
@@ -539,7 +785,8 @@ def main(argv=None) -> int:
         )
         print(
             f"[NET] слушаю {args.host}:{server.port}, "
-            f"до {args.max_players} игроков",
+            f"до {args.max_players} игроков"
+            + (", TLS" if ssl_context is not None else ""),
             flush=True,
         )
         server_thread = threading.Thread(
@@ -547,7 +794,10 @@ def main(argv=None) -> int:
         )
         server_thread.start()
 
-        console = ServerConsole(runtime, server, world, stop_event)
+        console = ServerConsole(
+            runtime, server, world, stop_event,
+            scene_controller=scene_controller,
+        )
         if args.no_console:
             try:
                 while not stop_event.wait(0.5):

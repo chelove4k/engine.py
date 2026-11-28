@@ -54,9 +54,22 @@
 - **Компоненты.** Поведение можно подключать к любому объекту сцены
   верхнеуровневым ключом, без правки самого объекта.
 - **Триггер-зоны.** `trigger_object` задаёт выпуклый полигон и фильтр
-  `activates`; сервер присылает скриптам `on_trigger_enter`/`on_trigger_exit`.
+  `activates`; сервер присылает скриптам `on_trigger_enter`/`on_trigger_exit`,
+  а `overlay trigger on` рисует зоны поверх мира.
+- **Команды клиентов.** `self.send_command(...)` отправляет прикладную
+  команду серверу, а серверные скрипты получают её в `on_client_command`
+  вместе с отправителем и временем перехвата.
+- **События и звук.** `self.Net.send_event(...)` доставляет `EVENT` клиентам,
+  `send_event_to(...)` — одному игроку, скрипты получают их в
+  `on_event(name, payload)`, а `self.Audio` проигрывает звук и музыку
+  одинаково в одиночной игре, на клиенте и на сервере.
+- **Динамический спавн и жизненный цикл игрока.** Серверный скрипт создаёт
+  объект на игрока через `self.Net.spawn_for(player_id, data)`; объект сразу
+  реплицируется и получает ввод этого игрока. Вход и выход приходят в
+  `on_player_join`/`on_player_leave`, а объекты `spawn_for` удаляются при
+  выходе игрока автоматически.
 - **Наблюдаемость.** Консольные команды `show`, `pshow`, `vshow`, `ishow`,
-  `overlay`, `clear`; отдельный стресс-тест для горячего пути.
+  `overlay`, `clear`, `scene`; отдельный стресс-тест для горячего пути.
 - **Только stdlib для сети.** `socket`, `selectors`, `struct`, `threading`,
   `multiprocessing`, `queue`, `json`, `zlib`, `time` — без ENet и Twisted.
 
@@ -112,6 +125,59 @@ python client_main.py --host 192.168.1.10 --port 7777 --name player
 
 Полезные параметры клиента: `--scene`, `--token`, `--anticheat log|kick`.
 Сцену также можно задать переменной окружения `PYENGINE_SCENE`.
+
+Снапшоты фильтруются зоной интереса: по умолчанию сервер шлёт клиенту только
+объекты в радиусе `AOI_RADIUS = 512` единиц мира вокруг его персонажа (слоты
+игроков и объекты `spawn_for` видны всегда). Это снижает исходящий трафик
+примерно в 5 раз при 100 объектах в мире. Радиус меняется флагом
+`--aoi-radius` у `server_main.py` и `render.py --mode host`; `0` отключает
+фильтр.
+
+### TLS (опционально)
+
+Шифрование включается флагами и не требует сторонних библиотек в runtime —
+только PEM-сертификат и ключ. Для локальной отладки сертификат можно создать
+встроенной утилитой (нужен пакет `cryptography`):
+
+```powershell
+python -m net.tls --out cert.pem --key key.pem
+```
+
+```powershell
+# сервер
+python server_main.py --ssl-cert cert.pem --ssl-key key.pem --port 7777
+
+# клиент: проверка по системному хранилищу
+python client_main.py --host 192.168.1.10 --port 7777 --name player --ssl
+
+# клиент с собственным CA или для локального самоподписанного сертификата
+python client_main.py --host 127.0.0.1 --port 7777 --ssl --ssl-ca cert.pem
+```
+
+В режиме `host` достаточно `--ssl-cert` (и `--ssl-key`): сервер поднимется с
+TLS, а клиент будет доверять этому же сертификату. `--ssl-insecure` отключает
+проверку сертификата — только для отладки. `--ssl-hostname` задаёт имя для
+проверки, если оно отличается от `--host`.
+
+### Демо предсказания `spawn_for`
+
+Сцена `access/scenes/net_prediction_demo.json` проверяет клиентское
+предсказание динамических объектов:
+
+```powershell
+# первый клиент поднимает сервер
+python render.py --mode host --port 7777 --name host --scene access/scenes/net_prediction_demo.json
+
+# второй клиент подключается к нему
+python render.py --mode join --host 127.0.0.1 --port 7777 --name guest --scene access/scenes/net_prediction_demo.json
+```
+
+`WASD` двигают владельца, `ЛКМ`/`SPACE` стреляют, стрелки `LEFT`/`RIGHT` во
+время полёта подкручивают снаряд. Серверный менеджер создаёт снаряд через
+`self.Net.spawn_for` с `prediction: "owner"`. Владелец видит выстрел сразу и
+ведёт его локально, остальные клиенты — по снапшотам, а `CORRECTION` плавно
+гасит расхождение. Сцена работает и в `solo` (снаряд создаётся локально), но
+смысл предсказания виден только в мультиплеере.
 
 ### Управление в демо-сцене
 
@@ -185,7 +251,7 @@ engine.py/
 
 | Документ | О чём |
 | --- | --- |
-| [SCRIPTING_API.md](SCRIPTING_API.md) | Полный API скриптов: жизненный цикл, ввод, камера, коллизии |
+| [SCRIPTING_API.md](SCRIPTING_API.md) | Полный API скриптов: жизненный цикл, ввод, камера, сеть, звук, коллизии |
 | [COMPONENTS.md](COMPONENTS.md) | Компоненты, события мыши и клавиатуры, слои отрисовки |
 | [NETWORK_ARCHITECTURE.md](NETWORK_ARCHITECTURE.md) | Server authority, протокол, предсказание, интерполяция |
 | [docs/CODE_GUIDE.md](docs/CODE_GUIDE.md) | Карта исходников: каждый модуль и потоки выполнения |
@@ -199,7 +265,7 @@ engine.py/
 ## Тесты
 
 ```powershell
-python -m unittest tests.test_net tests.test_engine
+python -m unittest tests.test_net tests.test_engine tests.test_script_net
 ```
 
 Стресс-тест запускается отдельно и не входит в обычный `unittest`-набор:
@@ -208,6 +274,7 @@ python -m unittest tests.test_net tests.test_engine
 python tests/stress_test.py
 python tests/stress_test.py --scenario cache,contention --processes 8
 python tests/stress_test.py --scenario all --objects 2000 --json docs/reports/my-run.json
+python tests/stress_net.py --players 8 --duration 30
 ```
 
 ---
@@ -392,6 +459,12 @@ new_object = self.create_object("""
 предсказание владельца остаются на короткой задержке
 `POSITION_INTERPOLATION_DELAY` (40 мс).
 
+Каждый снапшот добавляет в историю позицию объекта, даже если она не
+изменилась. Благодаря этому остановка подтверждается явно: два последних
+отсчёта совпадают, скорость равна нулю, и спрайт не уезжает вперёд по
+экстраполяции с последующим откатом. Экстраполяция срабатывает только при
+пропуске снапшота, когда история действительно обрывается.
+
 Все константы находятся в `config.py` и `net/config.py`:
 `SIMULATION_HZ`, `FIXED_DT`, `POSITION_INTERPOLATION_DELAY`,
 `POSITION_HISTORY_SIZE`, `SNAPSHOT_ACTIVE_WINDOW`,
@@ -400,7 +473,7 @@ new_object = self.create_object("""
 ### Консольные команды
 
 В окне движка доступны служебные команды `show`, `pshow`, `vshow`, `ishow`,
-`overlay` и `clear`.
+`overlay`, `clear` и `scene`.
 
 `clear` удаляет из сцены все объекты, подходящие под указанный признак:
 
@@ -429,6 +502,34 @@ clear t dynamic_object
 Удаление идёт через обычную команду `remove`: объект исчезает из сцены, его
 спрайт убирается из рендера, а связанный скрипт получает `stop()`.
 
+### Смена сцены во время симуляции
+
+В одиночной игре сцену можно сбросить к стартовому состоянию или заменить
+другой без перезапуска движка:
+
+```text
+scene status
+scene reset
+scene load access/scenes/net_demo.json
+```
+
+`scene reset` перечитывает файл текущей сцены, `scene load <path>` — указанный
+файл, а `scene status` показывает путь, число объектов и поколение сцены.
+Перед удалением старого мира новый файл полностью читается и валидируется:
+ошибка пути или JSON оставляет работающую сцену нетронутой.
+
+Смена сцены останавливает все скрипты и дожидается подтверждения от
+скриптовых процессов, затем удаляет объекты, триггеры и состояние рендерера
+(команда `clear`) и регистрирует новую сцену.
+
+В мультиплеере сценой управляет сервер: в консоли headless-сервера доступны
+те же `scene status|reset|load`, а в режиме `host` — в консоли хоста (первый
+клиент). Клиентская команда не переключает сцену локально, а отправляет
+серверу `engine.scene`. Сервер рассылает `SCENE`, сбрасывает историю
+снапшотов и присылает полный baseline; клиенты очищают рендер и перечитывают
+ту же сцену для локальных скриптов и предсказания. Предполагается, что файл
+сцены доступен и клиентам (общий проект/каталог).
+
 ### Стресс-тест
 
 Для проверки производительности ядра под разными нагрузками есть отдельный
@@ -436,11 +537,18 @@ clear t dynamic_object
 интерполяция рендера, живая регистрация объектов, пакетное создание и
 скриптовые циклы. Он не входит в обычный `unittest`-набор.
 
+Сетевой сервер проверяется отдельно — `tests/stress_net.py`: боты шлют ввод
+~100 Гц, сервер отдаёт снапшоты, в отчёте тик, CPU, RTT, трафик и разбивка
+времени тика по фазам (`--profile` добавляет cProfile).
+
 ```powershell
 python tests/stress_test.py
 python tests/stress_test.py --scenario cache,contention --processes 8
 python tests/stress_test.py --scenario all --objects 2000 --json docs/reports/my-run.json
+python tests/stress_net.py --players 8 --duration 30 --objects 100
+python tests/stress_net.py --players 8 --aoi-radius 0   # сравнение без AOI
 ```
 
 Подробное описание сценариев и параметров — в
-[tests/STRESS_TEST.md](tests/STRESS_TEST.md).
+[tests/STRESS_TEST.md](tests/STRESS_TEST.md). Базовый замер сети —
+[docs/reports/net_baseline.md](docs/reports/net_baseline.md).

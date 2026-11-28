@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | Публичный API | `pyengine.py` | То, с чем работает автор скрипта: `GameObject`, `script`, `Component`, ввод, камера |
 | Ядро/процессы | `render.py`, `stream.py`, `scripter_runner.py`, `server_main.py`, `client_main.py` | Окно, реестр объектов, исполнение скриптов, запуск сервера и клиента |
-| Инфраструктура | `memory_lib.py`, `config.py`, `scene.py`, `collision.py`, `caches.py`, `console.py` | Разделяемая память, валидация сцен, коллизии, консоль |
+| Инфраструктура | `memory_lib.py`, `config.py`, `scene.py`, `collision.py`, `caches.py`, `console.py`, `audio.py` | Разделяемая память, валидация сцен, коллизии, консоль, звук |
 | Сеть | `net/*` | Протокол, транспорт, сервер, клиент, предсказание и снапшоты |
 
 Главная мысль: **одна и та же симуляция** исполняется в процессе
@@ -77,7 +77,7 @@ GameServer проверяет заявки и рассылает дельты с
 
 ```text
 Arcade Window + Stream (после WELCOME)
-  ├─ локальные скрипты и предсказание своего owner-объекта
+  ├─ локальные скрипты и предсказание своего owner-слота и spawn_for-объектов
   ├─ NetClient.pump() → SnapshotState / corrections / events
   ├─ NetClient.send_input() → INPUT с заявкой
   └─ рендер: интерполяция удалённых + поправки CORRECTION
@@ -109,10 +109,17 @@ Arcade Window + Stream (после WELCOME)
 - `create_object()` — создаёт объект из JSON-строки, `dict` или списка.
 - `TriggerEvent` — событие `enter`/`exit` триггер-зоны с плоскими полями
   `trigger_*` и `object_*`.
+- `ClientCommandEvent` — перехваченная сервером команда клиента: имя,
+  payload, отправитель и время.
+- `PlayerEvent` — вход/выход игрока на сервере: действие, имя, owner-слот,
+  число игроков и признак `scene_reset`.
 - `script` — базовый класс поведения: `start`, `update`, `fixed_update`,
   `stop`, обработчики мыши/клавиатуры, `on_trigger_enter`/`on_trigger_exit`,
-  `dispatch_trigger_event`, `find_object`, `create_object`,
-  `get_pressed_keys`, `bind_input`, `dispatch_network_click`, `step`.
+  `on_client_command`/`dispatch_client_command`, `send_command`,
+  `on_player_join`/`on_player_leave`/`dispatch_player_event`,
+  `on_event`/`dispatch_event`, `find_object`,
+  `create_object`, `get_pressed_keys`, `bind_input`,
+  `dispatch_network_click`, `step`.
 - `Component` — подкласс `script` для переиспользуемого поведения из
   `access/components`.
 - `push_dependencies` / `pop_dependencies` / `current_dependencies` —
@@ -128,12 +135,20 @@ Arcade Window + Stream (после WELCOME)
 **Что внутри:**
 
 - `Game(arcade.Window)` — главное окно:
-  - `_render_queue()` разбирает команды `Stream` (добавить/удалить/обновить);
+  - `_render_queue()` разбирает команды `Stream` (добавить/удалить/обновить),
+    `client_command` от клиентских скриптов и локальные `engine_event`;
+  - `_apply_engine_event()` обрабатывает `audio.*`/`engine.*`, а остальные
+    события отправляет в `Stream` командой `dispatch_event` — так они
+    доходят до `on_event` скриптов;
   - `_read_camera_state()`, `_track_camera_target()` — камера;
   - `_interpolate_sprite_positions()` и `_position_from_history()` — плавное
-    движение по истории тиков, с ограниченной экстраполяцией;
+    движение по истории тиков; экстраполяция включается только когда снапшот
+    действительно пропущен;
   - `_hit_test()` и hit-grid — попадание мыши по спрайтам;
   - `_net_update()` — `pump()`, снапшоты, коррекции, отправка ввода;
+    `_apply_net_corrections()` гасит поправку на экране и отправляет истинное
+    состояние в `Stream` командой `net_correction`, чтобы предсказание
+    продолжило с серверной позиции, а не копило сдвиг;
   - `on_draw()` — отрисовка спрайтов, оверлеев и коллизий.
 - `ManagedQueue` и наследники (`RenderInQueue`, `MainInQueue`,
   `ProccesInQueue` и т.д.) — тонкие обёртки над `multiprocessing.Queue`.
@@ -151,12 +166,24 @@ Arcade Window + Stream (после WELCOME)
 
 **Что внутри:**
 
-- Очередь команд: регистрация, удаление, `find_object`, `clear`, `stats`,
-  `camera_targets`, `net_objects`, `trigger_tick`.
+- Очередь команд: регистрация, удаление, `find_object`, `clear`, `scene`,
+  `stats`, `camera_targets`, `net_objects`, `net_spawn`, `net_despawn`,
+  `net_correction`, `trigger_tick`, `dispatch_event`.
+- `net_correction`: серверная коррекция owner-объекта записывается прямо в
+  `VisualCache`, поэтому следующий `fixed_update` скрипта читает уже
+  исправленную позицию.
 - Выдача `render_id` из free-list с поколениями (`generation`) — защита от
   команд старого объекта после переиспользования слота.
 - Индексы идентичности (`class`/`name`/`type`) для быстрого поиска.
 - Загрузка сцены (`__init_scene_objects`) и регистрация пачкой.
+- Смена сцены на лету (`__scene_command`, `__begin_scene_switch`,
+  `__clear_all_objects`, `__finalize_scene`): новый файл читается заранее,
+  старые скрипты останавливаются и подтверждают остановку, затем удаляется
+  реестр, триггеры и состояние рендерера. В `solo` и `server` команда
+  выполняется напрямую; в `client` — только с флагом `remote` по `SCENE` от
+  сервера. Вместе с `SCENE` приходит новый `owner_render_id`; после
+  финализации `__broadcast_net_owner` отправляет его воркерам командой
+  `set_net_owner`, потому что скриптовые процессы переживают смену сцены.
 - `__add_script` и `__should_run_script` — фильтрация скриптов по роли
   процесса: `solo`, `server`, `client` (см. `net_role`).
 - Реестр триггер-зон (`_triggers`, `_trigger_contacts`): после `trigger_tick`
@@ -185,10 +212,25 @@ Arcade Window + Stream (после WELCOME)
   пересчитать триггеры командой `trigger_tick`.
 - `__dispatch_trigger_events()` — раздаёт `enter`/`exit` скриптам объекта,
   чей `render_id` указан в событии.
+- `shutdown_all` — останавливает все скрипты и отвечает `scene_ready`, чтобы
+  `Stream` безопасно удалил старую сцену.
 - `__dispatch_network_clicks()` — клик доставляется всем подходящим объектам,
   а не только владельцу ввода.
+- `__dispatch_client_command()` — команда клиента раздаётся всем серверным
+  скриптам.
 - `__handle_worker_message()` — `add_script`, `remove`, `shutdown`,
-  `net_join`, `net_leave`; загрузка модуля и активация `start()`.
+  `net_join`, `net_leave`, `set_net_owner`, `dispatch_event`,
+  `player_event`, `client_command`; загрузка модуля и активация `start()`.
+- `__dispatch_player_event()` — раздаёт `PlayerEvent` всем скриптам через
+  `on_player_join`/`on_player_leave`.
+- `__spawn_for()` / `__claim_owner()` — `self.Net.spawn_for`: создают объект,
+  пишут владельца в `net_object_events`, обновляют
+  `ServerSimulation.bindings`, чтобы новый скрипт получил ввод игрока, и
+  запоминают объект в `_spawned_objects[client_id]`. Для
+  `prediction=owner` в событие кладётся определение объекта (`spawn`), чтобы
+  `EngineWorld` переслал его владельцу как `engine.net_spawn`.
+- `__remove_spawned()` вызывается по `net_leave` и удаляет объекты игрока;
+  `net_scene_reset` очищает трекинг без `remove()`, так как сцена уже пуста.
 
 ### `server_main.py` — headless-сервер
 
@@ -201,9 +243,14 @@ Arcade Window + Stream (после WELCOME)
   запускает `Stream` с `net_role="server"` и `scripter_runner`.
 - `GameServer` + `EngineWorld` — сетевой цикл и мост к симуляции.
 - `ServerConsole` — команды `players`, `netstat`, `kick`, `anticheat`,
-  добавление/остановка отладочных скриптов.
+  `scene status|reset|load`, добавление/остановка отладочных скриптов.
+- `SceneController` — вне серверного цикла переключает сцену через `Stream`,
+  пересчитывает сетевые роли и отдаёт результат в `GameServer.apply_scene`.
 - `_wait_scene()` — ждёт, пока сцена зарегистрируется, и возвращает объекты
-  с сетевыми ролями.
+  с сетевыми ролями. Реестр `Stream` заполняется по объекту, а очередь уже
+  отвечает на `stats`/`net_objects`, поэтому нужное число сетевых объектов
+  сверяется с файлом сцены: иначе `owner_slots` остался бы пустым и игроки
+  не получили бы слоты.
 - `main()` — аргументы `scene`, `--host`, `--port`, `--max-players`,
   `--token`, `--anticheat`, `--no-console`.
 
@@ -289,10 +336,12 @@ Arcade Window + Stream (после WELCOME)
 
 **Зачем:** отладка без перезапуска.
 
-**Что внутри:** `OverlaySettings` (какие оверлеи включены), парсер команд
-`show`, `pshow`, `vshow`, `ishow`, `overlay`, `clear`; `_stream_request()`
+**Что внутри:** `OverlaySettings` (какие оверлеи включены: `collision`,
+`trigger`, `info`), парсер команд
+`show`, `pshow`, `vshow`, `ishow`, `overlay`, `clear`, `scene`; `_stream_request()`
 для запросов к `Stream`; `_clear_command()` — удаление объектов по
-`class`/`name`/`layer`/`type`; `console()` — цикл чтения команд.
+`class`/`name`/`layer`/`type`; `_scene_command()` — `scene status|reset|load`;
+`console()` — цикл чтения команд.
 
 ---
 
@@ -307,20 +356,22 @@ Arcade Window + Stream (после WELCOME)
 
 Сетевые константы: `PROTOCOL_VERSION`, порт/хост по умолчанию,
 `TICK_RATE`, `SNAPSHOT_HZ = 20`, задержки ввода, `INTERP_DELAY_TICKS = 10`,
-допуски сверки заявок, таймауты, `AnticheatPolicy` (`log` / `kick`).
+`MAX_COMMANDS_PER_SEC = 50`, допуски сверки заявок, таймауты,
+`AnticheatPolicy` (`log` / `kick`).
 
 ### `net/protocol.py`
 
 Бинарный протокол. Заголовок `!BBII` (тип, флаги, seq, tick), тело через
-`struct`; JSON только в `EVENT`.
+`struct`; JSON только в `EVENT` и `COMMAND`.
 
 - `MessageType`: `HELLO`, `WELCOME`, `REJECT`, `INPUT`, `SNAPSHOT`,
-  `CORRECTION`, `EVENT`, `RESYNC`, `PING`, `PONG`, `ACK`, `BYE`.
+  `CORRECTION`, `EVENT`, `COMMAND`, `RESYNC`, `PING`, `PONG`, `ACK`, `BYE`.
 - `FrameFlags`, `RejectCode`, `CorrectionReason`, `ProtocolError`.
 - `Hello` / `Welcome` / `Reject` — рукопожатие.
 - `InputFrame` + `state_crc()` — ввод, клики и заявки на сверку.
 - `SpawnRecord` / `StateRecord` / `Snapshot` — дельта-снапшоты.
-- `Correction`, `EVENT`, `RESYNC`, `ACK`, `PING/PONG`.
+- `CommandMessage` — C→S команда клиента (имя, payload, tick, seq).
+- `Correction`, `EVENT`, `COMMAND`, `RESYNC`, `ACK`, `PING/PONG`.
 - Пары `encode_*` / `decode_*` для каждого сообщения.
 
 ### `net/transport.py`
@@ -331,8 +382,24 @@ TCP с префиксом длины, неблокирующие сокеты.
   лимиты `MAX_FRAME_BYTES` и `MAX_PENDING_BYTES`.
 - `TcpListener` — слушающий сокет; `port=0` выбирает свободный порт.
 - `ConnectionSet` — регистрация соединений в `selectors` с автоматическим
-  `EVENT_WRITE`, когда есть что отправлять.
+  `EVENT_WRITE`, когда есть что отправлять (или идёт TLS-рукопожатие).
 - Исключения `TransportError`, `ConnectionClosed`, `FrameTooLarge`.
+
+### `net/tls.py`
+
+Опциональный TLS только на стандартном `ssl`; выключен, пока не передан
+контекст.
+
+- `create_server_context(cert, key)` — контекст сервера из PEM-файлов.
+- `create_client_context(cafile, insecure=False)` — проверка цепочки и имени
+  хоста; `insecure` отключает её для локальной отладки.
+- `TlsError` — ошибка рукопожатия на клиенте.
+- `generate_self_signed(...)` и `python -m net.tls --out cert.pem --key key.pem`
+  — утилита для локального сертификата (только при запуске, runtime её не
+  вызывает); для неё нужен пакет `cryptography`.
+- `TcpListener(ssl_context=...)` оборачивает принятые сокеты, а рукопожатие
+  продвигается неблокирующе в `TcpConnection.flush/receive`, поэтому сервер
+  не зависает на медленном клиенте.
 
 ### `net/loopback.py`
 
@@ -397,15 +464,53 @@ CRC32 сцены и скриптов. При входе клиент и серв
 - `CorrectionBuffer` — визуальные поправки: рендер плавно гасит смещение,
   симуляция его не видит.
 
+### `net/script_api.py`
+
+`ScriptNet` — то, что скрипт видит как `self.Net`:
+
+- роль (`solo` / `client` / `server`), `player_id`, `owner_render_id`,
+  `player_count`, `max_players`;
+- `is_owner(obj)` — сравнение с owner-слотом клиента;
+- `send_event(name, payload)` — широковещательный канал наружу.  На сервере
+  событие уходит в `net_script_events`, на клиенте и в одиночной игре — в
+  `render_in_stream` командой `engine_event`.
+- `send_event_to(player_id, name, payload)` — адресное событие; на сервере
+  добавляет в очередь поле `target`.
+- `spawn_for(player_id, data)` — только сервер: создаёт объект на игрока,
+  закрепляет его `render_id` через `net_object_events` и удаляет объект при
+  выходе игрока (`net_leave`) или смене сцены. При `prediction=owner`
+  владелец получает определение объекта и создаёт локальную копию с тем же
+  `render_id` (`engine.net_spawn` / `engine.net_despawn`).
+- `set_owner_render_id(...)` — обновление слота на месте после `SCENE`;
+  объект общий для всех скриптов процесса, поэтому перезапуск не нужен.
+
+### `audio.py`
+
+- `AudioManager` — рендерер: лениво импортирует Arcade, кэширует звуки,
+  хранит активные плееры, музыку и мастер-громкость;
+- `ScriptAudio` — скриптовый `self.Audio`: переводит вызовы в события
+  `audio.play` / `audio.music` / `audio.stop*` и отправляет их через
+  `ScriptNet`.
+
 ### `net/engine_world.py`
 
 Мост `GameServer` → процесс симуляции:
 
-- `on_join` / `on_leave` — выдача и освобождение owner-слота;
+- `on_join` / `on_leave` — выдача и освобождение owner-слота, команды
+  `net_join`/`net_leave` и `player_event` для скриптов;
+- `set_player_name` — имя игрока для `PlayerEvent`;
+- `on_client_command` — пересылка команды клиента и метаданных в
+  `worker_queue`;
 - `apply_input` — отправка кадра в `worker_queue`;
 - `step(tick)` — команда `net_tick` и ожидание `executed_tick`;
 - `snapshot_state` / `object_state` — чтение авторитетного `VisualCache`;
-- `poll_network_events` — динамически созданные объекты;
+- `poll_network_events` — динамически созданные объекты и владельцы из
+  `spawn_for` (`owner_client_id`); для `prediction=owner` пересылает владельцу
+  `engine.net_spawn`/`engine.net_despawn`, а `owned_by()` отдаёт все id клиента
+  для сверки заявок;
+- `poll_script_events` — события `self.Net.send_event` из процесса скриптов,
+  которые `GameServer.broadcast_event` рассылает клиентам; событие с полем
+  `target` уходит в `targeted_event_sink` (`send_event_to`);
 - `set_replicated` — обновление набора реплицируемых `render_id`.
 
 ### `net/server.py`
@@ -415,8 +520,11 @@ CRC32 сцены и скриптов. При входе клиент и серв
 - `ClientSession` — состояние подключения, очередь ввода, заявки, RTT,
   счётчики расхождений.
 - `GameServer` — `start`, `poll`, `run_forever`, `_accept`, `_on_hello`,
-  `_on_input`, `_advance`, `_validate_claims`, `_send_correction`,
-  `_broadcast_snapshot`, таймауты, `kick`, `broadcast_event`, `stats`.
+  `_on_input`, `_on_command`, `_advance`, `_validate_claims`,
+  `_send_correction`, `_broadcast_snapshot`, таймауты, `kick`,
+  `broadcast_event`, `send_event_to`, `stats`. События скриптов проходят
+  через общий лимит `MAX_SCRIPT_EVENTS_PER_SEC`; отброшенные считает
+  `script_events_dropped`.
 - `NullWorld` — заглушка мира для тестов и пустого сервера.
 
 Сервер принимает только ввод, сам считает тик, сверяет заявки и рассылает
@@ -428,7 +536,7 @@ CRC32 сцены и скриптов. При входе клиент и серв
 
 - `connect()` — TCP + `HELLO`, ожидание `WELCOME` или `REJECT`;
 - `pump()` — неблокирующее чтение и разбор сообщений;
-- `send_input()`, `send_ack()`, `send_resync()`, `ping()`;
+- `send_input()`, `send_command()`, `send_ack()`, `send_resync()`, `ping()`;
 - `state` (`SnapshotState`), `corrections`, `events`, `clock_sync`;
 - `drain_corrections()` / `drain_events()` для рендера;
 - `close()`.
@@ -464,6 +572,20 @@ CRC32 сцены и скриптов. При входе клиент и серв
 Детерминированный игрок для сетевого демо: одинаковый код на сервере и
 клиенте, поэтому предсказание совпадает с авторитетной симуляцией.
 
+### `access/scripts/net_prediction_*.py`
+
+Демо предсказания `spawn_for` для сцены
+`access/scenes/net_prediction_demo.json`:
+
+* `net_prediction_player.py` — движение владельца и команда `shoot`
+  (в одиночной игре создаёт снаряд локально);
+* `net_prediction_manager.py` — серверный менеджер: по команде клиента
+  вызывает `self.Net.spawn_for` с `prediction=owner` и держит кулдаун;
+* `net_prediction_projectile.py` — детерминированный полёт снаряда,
+  `LEFT`/`RIGHT` подкручивают его в полёте, время жизни ограничено;
+* `net_prediction_bullet.py` — общий builder описания снаряда: сервер и
+  клиент должны создать одинаковый объект с серверным `render_id`.
+
 ### `access/scripts/test.py`
 
 Демо-«бегунок»: меняет `y` при старте, ходит влево-вправо, меняет `alpha` по
@@ -480,6 +602,14 @@ CRC32 сцены и скриптов. При входе клиент и серв
 валидация сцен и триггеров, регистрация и жизненный цикл `render_id`,
 команды `Stream`, интерполяция, роли скриптов, `enter`/`exit`, сетевой путь
 рендера.
+
+### `tests/test_script_net.py`
+
+`ScriptNet`, `ScriptAudio`, `AudioManager`, `poll_script_events` и разбор
+событий рендерером: роли, владение, маршрутизация событий, ошибки
+транспорта и звуковые команды. Здесь же `PredictionDemoScriptTests`:
+сцена-демо `spawn_for`, builder снаряда, движение/удаление и кулдаун
+серверного менеджера.
 
 ### `tests/test_net.py`
 

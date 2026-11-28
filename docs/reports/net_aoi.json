@@ -1,0 +1,224 @@
+{
+  "generated_at": "2026-11-28T19:00:39",
+  "config": {
+    "players": 8,
+    "duration": 30.0,
+    "objects": 100,
+    "aoi_radius": 512.0,
+    "claims": false,
+    "poll_ms": 1.0,
+    "cpu_limit": 50.0,
+    "profile": false
+  },
+  "ok": true,
+  "results": [
+    {
+      "name": "network",
+      "ok": true,
+      "duration_s": 30.136893399991095,
+      "error": null,
+      "metrics": [
+        {
+          "scenario": "network",
+          "name": "players",
+          "value": 8.0,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "extra_objects",
+          "value": 100.0,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "duration",
+          "value": 30.00089199998183,
+          "unit": "s",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "tick.target",
+          "value": 100.0,
+          "unit": "Гц",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "tick.achieved",
+          "value": 99.9970267551317,
+          "unit": "Гц",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "tick.deficit",
+          "value": 0.0029732448683006396,
+          "unit": "%",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "dropped_ticks",
+          "value": 0.0,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "server.cpu",
+          "value": 26.874200940441646,
+          "unit": "% ядра",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "phase.apply_inputs",
+          "value": 0.06545066381817005,
+          "unit": "ms/тик",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "phase.world_step",
+          "value": 0.05484432684317572,
+          "unit": "ms/тик",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "phase.validate_claims",
+          "value": 0.007810949459307355,
+          "unit": "ms/тик",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "phase.broadcast_snapshot",
+          "value": 1.2676061477792138,
+          "unit": "ms/снапшот",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "phase.broadcast_snapshot_p95",
+          "value": 1.5255000325851142,
+          "unit": "ms",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "input.rate_per_bot",
+          "value": 100.07619106797952,
+          "unit": "Гц",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "snapshots.received_per_bot",
+          "value": 20.03273769327805,
+          "unit": "Гц",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "corrections",
+          "value": 0.0,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "traffic.in",
+          "value": 49.67830805458726,
+          "unit": "КиБ/с",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "traffic.out",
+          "value": 30.853119092277673,
+          "unit": "КиБ/с",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "traffic.out_per_bot",
+          "value": 3.856639886534709,
+          "unit": "КиБ/с",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "desyncs",
+          "value": 0.0,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "aoi.radius",
+          "value": 512.0,
+          "unit": "ед. мира",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "aoi.visible_per_bot",
+          "value": 16.375,
+          "unit": "шт",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "rtt.p50",
+          "value": 2.664,
+          "unit": "ms",
+          "note": ""
+        },
+        {
+          "scenario": "network",
+          "name": "rtt.p95",
+          "value": 4.593,
+          "unit": "ms",
+          "note": ""
+        }
+      ],
+      "checks": [
+        {
+          "name": "clients_connected",
+          "ok": true,
+          "detail": "8 ботов"
+        },
+        {
+          "name": "clients_stay_connected",
+          "ok": true,
+          "detail": "все боты живы в конце прогона"
+        },
+        {
+          "name": "tick_rate_ok",
+          "ok": true,
+          "detail": "100.0 из 100 Гц"
+        },
+        {
+          "name": "no_dropped_ticks",
+          "ok": true,
+          "detail": "dropped_ticks=0"
+        },
+        {
+          "name": "snapshots_delivered",
+          "ok": true,
+          "detail": "минимум 601 при ожидании >= 300"
+        },
+        {
+          "name": "cpu_ok",
+          "ok": true,
+          "detail": "26.9% ядра при лимите 50.0%"
+        }
+      ]
+    }
+  ]
+}

@@ -55,9 +55,13 @@ ENGINE_FIELDS = frozenset(
 # перезаписаны свойствами пользовательских компонентов.
 RESERVED_COMPONENT_PROPERTIES = frozenset({
     "GameObject", "Camera", "Mouse", "Keyboard", "ComponentConfig", "GlobalTime",
+    "Net", "Audio",
     "start", "update", "fixed_update", "stop", "is_pressed",
     "get_mouse_clicks", "find_object", "create_object", "creat_object",
     "on_trigger_enter", "on_trigger_exit", "dispatch_trigger_event",
+    "on_client_command", "dispatch_client_command", "send_command",
+    "on_event", "dispatch_event",
+    "on_player_join", "on_player_leave", "dispatch_player_event",
 })
 
 

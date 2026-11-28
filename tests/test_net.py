@@ -12,6 +12,7 @@ import queue
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -26,8 +27,10 @@ from net.directives import parse_network_directives, role_from_object
 from net.engine_world import EngineWorld
 from net.input_queue import InputQueue
 from net.input_source import FrameInputSource, snapshot_from_frame
-from net.server import GameServer
+from net.server import ClientSession, GameServer
+from net.tls import TlsError, create_client_context, create_server_context
 from net.simulation import ServerSimulation
+from net.config import DESYNC_KICK, MAX_SCRIPT_EVENTS_PER_SEC, SNAPSHOT_HISTORY
 from net.keys import (
     BITSET_BYTES,
     KEY_NAMES,
@@ -45,10 +48,14 @@ from net.protocol import (
     MessageType,
     ProtocolError,
     RejectCode,
+    SceneAction,
+    SceneChange,
     Snapshot,
     SpawnRecord,
     StateRecord,
     Welcome,
+    decode_scene_message,
+    encode_scene_message,
 )
 from net.state import ObjectState, SnapshotState
 from net.transport import (
@@ -59,6 +66,60 @@ from net.transport import (
     TcpListener,
     TransportError,
 )
+
+try:  # сертификат нужен только TLS-тестам; без пакета они пропускаются.
+    import datetime
+    import ipaddress
+    import shutil
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:  # pragma: no cover - зависит от окружения
+    _HAS_CRYPTOGRAPHY = False
+
+
+def _write_self_signed_certificate(directory: str) -> tuple[str, str]:
+    """Пишет самоподписанный сертификат и ключ для localhost/127.0.0.1."""
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("localhost"),
+                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                ]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = os.path.join(directory, "cert.pem")
+    key_path = os.path.join(directory, "key.pem")
+    with open(cert_path, "wb") as handle:
+        handle.write(certificate.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as handle:
+        handle.write(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+    return cert_path, key_path
 
 
 def _accept(listener: TcpListener, timeout: float = 3.0) -> TcpConnection:
@@ -274,6 +335,64 @@ class ProtocolTests(unittest.TestCase):
         payload = protocol.encode_message(MessageType.EVENT, body=body)
         with self.assertRaises(ProtocolError):
             protocol.decode_event_message(payload)
+
+    def test_command_roundtrip(self):
+        payload = protocol.encode_command_message(
+            "jump",
+            {"height": 2, "text": "тест"},
+            tick=17,
+            seq=4,
+        )
+        decoded = protocol.decode_command_message(payload)
+        self.assertEqual(decoded.name, "jump")
+        self.assertEqual(decoded.payload, {"height": 2, "text": "тест"})
+        self.assertEqual(decoded.tick, 17)
+        self.assertEqual(decoded.seq, 4)
+
+    def test_command_bad_json_and_size(self):
+        raw = b"{not json}"
+        body = bytes((1,)) + b"c" + struct.pack("!H", len(raw)) + raw
+        payload = protocol.encode_message(MessageType.COMMAND, body=body)
+        with self.assertRaises(ProtocolError):
+            protocol.decode_command_message(payload)
+
+        with self.assertRaises(ProtocolError):
+            protocol.encode_command_message(
+                "big", {"data": "x" * (protocol.MAX_COMMAND_BYTES + 1)}
+            )
+
+    def test_scene_message_roundtrip(self):
+        change = SceneChange(
+            epoch=3,
+            action=SceneAction.LOAD,
+            scene_hash=0x11223344,
+            scripts_hash=0x55667788,
+            owner_render_id=7,
+            scene="access/scenes/net_demo.json",
+            tick=42,
+        )
+        payload = encode_scene_message(change)
+        message = protocol.decode_message(payload)
+        self.assertEqual(message.type, MessageType.SCENE)
+        self.assertTrue(message.flags & FrameFlags.RESET)
+        self.assertEqual(message.tick, 42)
+        decoded = decode_scene_message(payload)
+        self.assertEqual(decoded.epoch, 3)
+        self.assertEqual(decoded.action, SceneAction.LOAD)
+        self.assertEqual(decoded.scene_hash, 0x11223344)
+        self.assertEqual(decoded.scripts_hash, 0x55667788)
+        self.assertEqual(decoded.owner_render_id, 7)
+        self.assertEqual(decoded.scene, "access/scenes/net_demo.json")
+        self.assertEqual(decoded.tick, 42)
+
+    def test_scene_message_rejects_long_path_and_wrong_type(self):
+        with self.assertRaises(ProtocolError):
+            encode_scene_message(SceneChange(
+                scene="x" * (protocol.MAX_SCENE_PATH_BYTES + 1)
+            ))
+        payload = protocol.encode_message(MessageType.PING)
+        with self.assertRaises(ProtocolError):
+            decode_scene_message(payload)
 
     def test_time_messages(self):
         payload = protocol.encode_time_message(MessageType.PING, t0=111)
@@ -962,13 +1081,65 @@ class EngineWorldTests(unittest.TestCase):
         join_message = self.worker.get_nowait()
         self.assertEqual(join_message["command"], "net_join")
         self.assertEqual(join_message["render_id"], 10)
+        self.assertEqual(
+            self.worker.get_nowait()["command"], "player_event"
+        )
         self.worker.get_nowait()  # net_join второго игрока
+        self.worker.get_nowait()  # player_event второго игрока
 
         world.on_leave(1)
         self.assertIsNone(world.owner_of(10))
         self.assertEqual(world._free_slots, [10])
         leave_message = self.worker.get_nowait()
         self.assertEqual(leave_message["command"], "net_leave")
+        self.assertEqual(
+            self.worker.get_nowait()["command"], "player_event"
+        )
+
+    def test_join_leave_events_carry_name_and_player_count(self):
+        world = self.make_world()
+        world.set_player_name(1, "Алиса")
+        world.set_player_name(2, "Боб")
+
+        world.on_join(1)
+        world.on_join(2)
+
+        messages = []
+        while True:
+            try:
+                messages.append(self.worker.get_nowait())
+            except queue.Empty:
+                break
+        events = [
+            message for message in messages
+            if message.get("command") == "player_event"
+        ]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["action"], "join")
+        self.assertEqual(events[0]["name"], "Алиса")
+        self.assertEqual(events[0]["render_id"], 10)
+        self.assertEqual(events[0]["player_count"], 1)
+        self.assertFalse(events[0]["scene_reset"])
+        self.assertEqual(events[1]["name"], "Боб")
+        self.assertEqual(events[1]["player_count"], 2)
+
+        world.on_leave(1)
+
+        messages = []
+        while True:
+            try:
+                messages.append(self.worker.get_nowait())
+            except queue.Empty:
+                break
+        leave = [
+            message for message in messages
+            if message.get("command") == "player_event"
+        ][-1]
+        self.assertEqual(leave["action"], "leave")
+        self.assertEqual(leave["name"], "Алиса")
+        self.assertEqual(leave["render_id"], 10)
+        self.assertEqual(leave["player_count"], 1)
+        self.assertFalse(leave["scene_reset"])
 
     def test_apply_input_drops_repeated_seq_and_sends_batch(self):
         world = self.make_world()
@@ -997,6 +1168,40 @@ class EngineWorldTests(unittest.TestCase):
         world.step(60)
         self.assertEqual(world.missed_ticks, 1)
 
+    def test_client_command_is_forwarded_with_metadata(self):
+        world = self.make_world()
+        event = {
+            "command_name": "jump",
+            "payload": {"height": 2},
+            "seq": 3,
+            "client_tick": 40,
+            "client_id": 7,
+            "player_name": "Алиса",
+            "peer": "127.0.0.1:5555",
+            "owner_render_id": 10,
+            "tick": 39,
+            "time": 12.5,
+            "timestamp": 1700000000.0,
+        }
+
+        world.on_client_command(event)
+
+        message = self.worker.get_nowait()
+        self.assertEqual(message["command"], "client_command")
+        self.assertEqual(message["proc_id"], 0)
+        self.assertEqual(message["command_name"], "jump")
+        self.assertEqual(message["payload"], {"height": 2})
+        self.assertEqual(message["client_id"], 7)
+        self.assertEqual(message["player_name"], "Алиса")
+        self.assertEqual(message["tick"], 39)
+        self.assertAlmostEqual(message["time"], 12.5)
+
+    def test_client_command_ignores_non_dict(self):
+        world = self.make_world()
+        world.on_client_command(None)
+        with self.assertRaises(queue.Empty):
+            self.worker.get_nowait()
+
     def test_snapshot_only_contains_replicated_ids(self):
         world = self.make_world()
         snapshot = world.snapshot_state()
@@ -1015,6 +1220,53 @@ class EngineWorldTests(unittest.TestCase):
         world = self.make_world()
         world.set_replicated([20])
         self.assertEqual(set(world.snapshot_state().objects), {20})
+
+    def test_apply_scene_rebuilds_slots_and_rejoins_players(self):
+        events = queue.SimpleQueue()
+        events.put({"render_id": 10, "network": {}})
+        world = self.make_world(network_events=events)
+        world.on_join(1)
+        world.on_join(2)
+        self.assertEqual(world.render_id_for(1), 10)
+        self.assertEqual(world.render_id_for(2), 20)
+        while True:
+            try:
+                self.worker.get_nowait()
+            except queue.Empty:
+                break
+        # Старая очередь событий и старые входные кадры не должны пережить
+        # смену сцены.
+        self.assertFalse(events.empty())
+        world.apply_input(1, protocol.make_input_frame(0, 1, {"D"}), 1)
+
+        world.apply_scene(
+            owner_slots=[30],
+            replicated_ids=[30, 31],
+            client_ids=[1, 2],
+        )
+
+        self.assertEqual(world.replicated_ids, {30, 31})
+        self.assertEqual(world.render_id_for(1), 30)
+        self.assertIsNone(world.render_id_for(2))
+        self.assertEqual(world.owner_of(30), 1)
+        self.assertEqual(world._pending, [])
+        messages = []
+        while True:
+            try:
+                messages.append(self.worker.get_nowait())
+            except queue.Empty:
+                break
+        commands = [message.get("command") for message in messages]
+        self.assertEqual(commands[0], "net_scene_reset")
+        self.assertEqual(commands.count("net_join"), 2)
+        self.assertNotIn("net_tick", commands)
+        joins = [
+            message for message in messages
+            if message.get("command") == "player_event"
+        ]
+        self.assertEqual(len(joins), 2)
+        self.assertTrue(all(message["action"] == "join" for message in joins))
+        self.assertTrue(all(message["scene_reset"] for message in joins))
 
     def test_poll_network_events_adds_replicated_objects(self):
         events = queue.SimpleQueue()
@@ -1083,14 +1335,27 @@ class _TestWorld:
         self.objects: dict[int, ObjectState] = {}
         self.owners: dict[int, int] = {}
         self.applied: list[tuple[int, int]] = []
+        self.commands: list[dict] = []
+        self.names: dict[int, str] = {}
+        self.join_names: list[str] = []
+
+    def set_player_name(self, client_id: int, name: str) -> None:
+        self.names[int(client_id)] = name
 
     def on_join(self, client_id: int) -> None:
         self.owners[client_id] = client_id
+        self.join_names.append(self.names.get(int(client_id), ""))
         self.objects[client_id] = ObjectState("player.png", 0.0, 0.0, 0.0)
 
     def on_leave(self, client_id: int) -> None:
         self.owners.pop(client_id, None)
         self.objects.pop(client_id, None)
+
+    def on_client_command(self, event) -> None:
+        self.commands.append(event)
+
+    def render_id_for(self, client_id: int) -> int:
+        return int(client_id)
 
     def apply_input(self, client_id: int, frame: InputFrame, tick: int) -> None:
         state = self.objects.get(client_id)
@@ -1183,15 +1448,25 @@ def _wait_for_object(client: NetClient, render_id: int, timeout: float = 3.0):
 
 class _ServerTestBase(unittest.TestCase):
     max_players = 2
+    # ``None`` — радиус по умолчанию из ``net/config.py``; число — свой AOI.
+    aoi_radius = None
+    # ``None`` — обычный TCP; контекст — TLS-сервер (см. ``_TlsServerTestBase``).
+    ssl_context = None
 
     def setUp(self):
         self.world = _TestWorld()
+        options = (
+            {} if self.aoi_radius is None
+            else {"aoi_radius": self.aoi_radius}
+        )
         self.server = GameServer(
             "127.0.0.1",
             0,
             max_players=self.max_players,
             world=self.world,
             verbose=False,
+            ssl_context=self.ssl_context,
+            **options,
         )
         self.runner = _ServerRunner(self.server).start()
         self.clients: list[NetClient] = []
@@ -1204,8 +1479,8 @@ class _ServerTestBase(unittest.TestCase):
                 pass
         self.runner.stop()
 
-    def connect(self, name: str = "player"):
-        client = NetClient("127.0.0.1", self.server.port, name=name)
+    def connect(self, name: str = "player", **options):
+        client = NetClient("127.0.0.1", self.server.port, name=name, **options)
         self.clients.append(client)
         welcome = client.connect()
         return client, welcome
@@ -1220,6 +1495,8 @@ class ServerIntegrationTests(_ServerTestBase):
         self.assertEqual(welcome.input_delay, 2)
         self.assertEqual(welcome.max_players, 2)
         self.assertEqual(self.server.by_id[1].name, "one")
+        # Имя должно быть у мира до on_join: иначе PlayerEvent придёт без него.
+        self.assertEqual(self.world.join_names, ["one"])
 
         _wait_for_object(client, 1)
         self.assertEqual(client.state.objects[1].sprite, "player.png")
@@ -1249,6 +1526,45 @@ class ServerIntegrationTests(_ServerTestBase):
         self.assertGreaterEqual(
             self.world.applied.count((welcome.client_id, 1)), 1
         )
+
+    def test_resync_returns_full_snapshot(self):
+        client, welcome = self.connect()
+        _wait_for_object(client, welcome.client_id)
+
+        def delta_seen():
+            client.pump(0.005)
+            snapshot = client.last_snapshot
+            return snapshot is not None and snapshot.base_tick != 0
+
+        _wait_for(delta_seen, description="дельта-снапшот до RESYNC")
+        self.assertTrue(client.send_resync())
+
+        def full_after_resync():
+            client.pump(0.005)
+            snapshot = client.last_snapshot
+            return snapshot is not None and snapshot.base_tick == 0
+
+        _wait_for(
+            full_after_resync,
+            description="полный снапшот после RESYNC",
+        )
+
+    def test_reconnect_after_bye_gets_new_id_and_state(self):
+        client, welcome = self.connect("one")
+        _wait_for_object(client, welcome.client_id)
+        old_id = welcome.client_id
+        client.close()
+        _wait_for(
+            lambda: old_id not in self.world.owners,
+            description="сервер снял старого игрока",
+        )
+
+        new_client, new_welcome = self.connect("one")
+
+        self.assertNotEqual(new_welcome.client_id, old_id)
+        self.assertEqual(self.world.names.get(new_welcome.client_id), "one")
+        self.assertEqual(self.server.admin_client_id, new_welcome.client_id)
+        _wait_for_object(new_client, new_welcome.client_id)
 
     def test_correct_claim_is_accepted_silently(self):
         client, welcome = self.connect()
@@ -1322,6 +1638,170 @@ class ServerIntegrationTests(_ServerTestBase):
         with self.assertRaises(ConnectionError):
             client.connect()
 
+    def test_client_command_reaches_world_with_sender_and_time(self):
+        client, welcome = self.connect("Алиса")
+        _wait_for_object(client, welcome.client_id)
+
+        self.assertTrue(client.send_command("buy", {"item": "sword"}))
+        event = _wait_for(
+            lambda: self.world.commands[0] if self.world.commands else None,
+            description="сервер перехватил команду",
+        )
+
+        self.assertEqual(event["command_name"], "buy")
+        self.assertEqual(event["payload"], {"item": "sword"})
+        self.assertEqual(event["client_id"], welcome.client_id)
+        self.assertEqual(event["player_name"], "Алиса")
+        self.assertEqual(event["owner_render_id"], welcome.client_id)
+        self.assertTrue(event["peer"])
+        self.assertGreaterEqual(event["seq"], 1)
+        self.assertGreaterEqual(event["tick"], 0)
+        self.assertGreater(event["time"], 0.0)
+        self.assertGreater(event["timestamp"], 0.0)
+        self.assertEqual(
+            self.server.by_id[welcome.client_id].commands_received, 1
+        )
+
+    def test_server_scene_change_clears_client_and_updates_hashes(self):
+        client, welcome = self.connect("one")
+        _wait_for_object(client, welcome.client_id)
+
+        self.server.submit(lambda: self.server.apply_scene(
+            scene_hash=0xAABBCCDD,
+            scripts_hash=0x00112233,
+            epoch=1,
+            scene="new_scene.json",
+            action="load",
+            owner_slots=[],
+            replicated_ids=[],
+        ))
+
+        _wait_for(
+            lambda: (client.pump(0.005), client.scene_epoch == 1)[1],
+            description="клиент получил SCENE",
+        )
+        self.assertEqual(client.scene_path, "new_scene.json")
+        self.assertEqual(client.owner_render_id, welcome.client_id)
+        self.assertEqual(self.server.scene_hash, 0xAABBCCDD)
+        self.assertEqual(self.server.scripts_hash, 0x00112233)
+
+        # После очистки клиент обязан получить полный снапшот новой сцены.
+        _wait_for_object(client, welcome.client_id)
+
+        # Старые хеши больше не принимаются, новые — принимаются.
+        old = NetClient(
+            "127.0.0.1", self.server.port, name="old",
+            scene_hash=0, scripts_hash=0,
+        )
+        self.clients.append(old)
+        with self.assertRaises(ConnectionError):
+            old.connect()
+
+        fresh = NetClient(
+            "127.0.0.1", self.server.port, name="fresh",
+            scene_hash=0xAABBCCDD, scripts_hash=0x00112233,
+        )
+        self.clients.append(fresh)
+        fresh_welcome = fresh.connect()
+        self.assertGreater(fresh_welcome.client_id, welcome.client_id)
+        _wait_for_object(fresh, fresh_welcome.client_id)
+
+    def test_scene_command_is_admin_only(self):
+        first, _ = self.connect("host")
+        second, _ = self.connect("guest")
+        calls = []
+        started = threading.Event()
+
+        def controller(action, path):
+            calls.append((action, path))
+            started.set()
+            return True, ""
+
+        self.server.scene_controller = controller
+        try:
+            self.assertTrue(first.send_command("engine.scene", {"action": "reset"}))
+            self.assertTrue(started.wait(2.0))
+            _wait_for(
+                lambda: self.server._scene_pending,
+                description="сервер приостановлен на время смены",
+            )
+
+            self.assertTrue(second.send_command("engine.scene", {"action": "reset"}))
+            events = _wait_for(
+                lambda: (second.pump(0.005), [
+                    event for event in second.drain_events()
+                    if event[0] == "engine.scene"
+                ])[1] or None,
+                description="отказ в правах",
+            )
+            self.assertFalse(events[0][1]["ok"])
+            self.assertIn("прав", events[0][1]["error"])
+            self.assertEqual(calls, [("reset", None)])
+        finally:
+            self.server.submit(self.server.cancel_scene_switch)
+            _wait_for(
+                lambda: not self.server._scene_pending,
+                description="сервер снова считает тики",
+            )
+
+    def test_script_event_is_broadcast_to_clients(self):
+        client, _welcome = self.connect("events")
+
+        # Серверный мир получает очередь событий скриптов и сток в GameServer.
+        # Метод EngineWorld переиспользуется поверх тестового мира.
+        events = queue.Queue()
+        self.world.script_events = events
+        self.world.event_sink = self.server.broadcast_event
+        self.world.poll_script_events = types.MethodType(
+            EngineWorld.poll_script_events, self.world
+        )
+        events.put({"name": "script.event", "payload": {"x": 3}})
+
+        delivered = _wait_for(
+            lambda: (
+                client.pump(0.005),
+                [
+                    item for item in client.drain_events()
+                    if item[0] == "script.event"
+                ],
+            )[1] or None,
+            description="EVENT от серверного скрипта",
+        )
+        self.assertEqual(delivered[0][1], {"x": 3})
+
+    def test_script_event_can_target_one_client(self):
+        first, first_welcome = self.connect("first")
+        second, _second_welcome = self.connect("second")
+
+        events = queue.Queue()
+        self.world.script_events = events
+        self.world.targeted_event_sink = self.server.send_event_to
+        self.world.poll_script_events = types.MethodType(
+            EngineWorld.poll_script_events, self.world
+        )
+        events.put({
+            "name": "private",
+            "payload": {"x": 1},
+            "target": first_welcome.client_id,
+        })
+
+        delivered = _wait_for(
+            lambda: (
+                first.pump(0.005),
+                [
+                    item for item in first.drain_events()
+                    if item[0] == "private"
+                ],
+            )[1] or None,
+            description="адресный EVENT",
+        )
+        self.assertEqual(delivered[0][1], {"x": 1})
+
+        second.pump(0.01)
+        self.assertFalse([
+            item for item in second.drain_events() if item[0] == "private"
+        ])
+
     def test_anticheat_mode_switches_at_runtime(self):
         self.assertEqual(self.server.policy.mode, "log")
         self.server.submit(lambda: self.server.set_anticheat("kick"))
@@ -1334,6 +1814,381 @@ class ServerIntegrationTests(_ServerTestBase):
             lambda: self.server.policy.mode == "log",
             description="режим log",
         )
+
+
+class AoiVisibilityTests(unittest.TestCase):
+    """Единичная проверка набора видимых ``render_id``."""
+
+    def test_players_and_owned_objects_ignore_distance(self):
+        class _World(_TestWorld):
+            def owned_by(self, client_id):
+                return (700,)
+
+        world = _World()
+        world.owners[1] = 1
+        world.owners[2] = 2
+        server = GameServer(
+            "127.0.0.1",
+            0,
+            max_players=2,
+            world=world,
+            verbose=False,
+            aoi_radius=10.0,
+        )
+        try:
+            session = ClientSession(None, client_id=1, owner_render_id=1)
+            state = SnapshotState()
+            for render_id, x in (
+                (1, 0.0),      # свой слот
+                (2, 900.0),    # слот другого игрока
+                (700, 900.0),  # динамический объект, которым владеет клиент
+                (800, 5.0),    # статический объект в радиусе
+                (900, 900.0),  # статический объект вне радиуса
+            ):
+                state.put(render_id, ObjectState("s.png", 0.0, x, 0.0))
+            self.assertEqual(
+                server._visible_ids(session, state), {1, 2, 700, 800}
+            )
+        finally:
+            server.stop()
+
+    def test_disabled_aoi_returns_all(self):
+        world = _TestWorld()
+        server = GameServer(
+            "127.0.0.1",
+            0,
+            max_players=2,
+            world=world,
+            verbose=False,
+            aoi_radius=0.0,
+        )
+        try:
+            session = ClientSession(None, client_id=1, owner_render_id=1)
+            state = SnapshotState()
+            state.put(1, ObjectState("s.png", 0.0, 0.0, 0.0))
+            state.put(2, ObjectState("s.png", 0.0, 900.0, 0.0))
+            self.assertIsNone(server._visible_ids(session, state))
+        finally:
+            server.stop()
+
+    def test_view_history_is_pruned_to_snapshot_window(self):
+        session = ClientSession(None, client_id=1, owner_render_id=1)
+        session.view_ticks = {tick: None for tick in range(1, 101)}
+        GameServer._prune_views(session, 100)
+        self.assertEqual(len(session.view_ticks), SNAPSHOT_HISTORY)
+        self.assertEqual(min(session.view_ticks), 100 - SNAPSHOT_HISTORY + 1)
+
+
+class AoiIntegrationTests(_ServerTestBase):
+    """Зона интереса в живом сервере: дальние объекты не уходят клиенту."""
+
+    aoi_radius = 64.0
+
+    def _put(self, render_id: int, x: float, y: float) -> None:
+        def apply() -> None:
+            self.world.objects[render_id] = ObjectState(
+                "crate.png", 0.0, x, y, 0.0
+            )
+
+        self.server.submit(apply)
+
+    def _move(self, render_id: int, x: float, y: float) -> None:
+        def apply() -> None:
+            state = self.world.objects.get(render_id)
+            if state is not None:
+                state.x = x
+                state.y = y
+
+        self.server.submit(apply)
+
+    def _pump_for(self, client: NetClient, seconds: float) -> None:
+        deadline = time.perf_counter() + seconds
+        while time.perf_counter() < deadline:
+            client.pump(0.005)
+            time.sleep(0.002)
+
+    def test_object_enters_and_leaves_interest_zone(self):
+        client, welcome = self.connect()
+        _wait_for_object(client, welcome.client_id)
+
+        # Дальний объект сервер видит, клиент — нет.
+        self._put(9001, 500.0, 0.0)
+        self._pump_for(client, 0.4)
+        self.assertNotIn(9001, client.state.objects)
+
+        # Вошёл в радиус — приходит spawn с полным состоянием.
+        self._move(9001, 10.0, 0.0)
+        _wait_for_object(client, 9001)
+        self.assertAlmostEqual(client.state.objects[9001].x, 10.0, places=3)
+
+        # Вышел из радиуса — приходит despawn.
+        self._move(9001, -500.0, 0.0)
+        _wait_for(
+            lambda: (client.pump(0.005), 9001 not in client.state.objects)[1],
+            description="объект вышел из зоны интереса",
+        )
+
+    def test_owner_object_is_visible_outside_radius(self):
+        client, welcome = self.connect()
+        _wait_for_object(client, welcome.client_id)
+
+        self._move(welcome.client_id, 5000.0, 0.0)
+
+        def moved_far():
+            client.pump(0.005)
+            state = client.state.objects.get(welcome.client_id)
+            return state is not None and state.x >= 5000.0
+
+        _wait_for(moved_far, description="owner-объект виден вне радиуса")
+
+    def test_aoi_does_not_break_delta_for_nearby_objects(self):
+        client, welcome = self.connect()
+        _wait_for_object(client, welcome.client_id)
+        self._put(9100, 20.0, 0.0)
+        _wait_for_object(client, 9100)
+
+        self._move(9100, 25.0, 0.0)
+
+        def updated():
+            client.pump(0.005)
+            state = client.state.objects.get(9100)
+            return state is not None and state.x >= 25.0
+
+        _wait_for(updated, description="дельта ближнего объекта применяется")
+
+
+class ServerKickTests(_ServerTestBase):
+    """Режим ``kick``: клиент получает BYE с причиной, сервер снимает сессию."""
+
+    def test_kick_sends_bye_with_reason(self):
+        offender, welcome = self.connect("cheat")
+        _wait_for_object(offender, welcome.client_id)
+
+        self.server.submit(
+            lambda: self.server.kick(welcome.client_id, "desync")
+        )
+        rejected = _wait_for(
+            lambda: (offender.pump(0.01), offender.rejected)[1],
+            description="BYE после кика",
+        )
+        self.assertEqual(rejected[1], "desync")
+        self.assertFalse(offender.connected)
+        _wait_for(
+            lambda: welcome.client_id not in self.server.by_id,
+            description="сессия удалена после кика",
+        )
+
+    def test_desync_threshold_kicks_in_kick_mode(self):
+        offender, welcome = self.connect("cheat")
+        _wait_for_object(offender, welcome.client_id)
+
+        def prepare():
+            self.server.set_anticheat("kick")
+            session = self.server.by_id[welcome.client_id]
+            session.desyncs = DESYNC_KICK - 1
+            session.correction_grace_tick = 0
+
+        self.server.submit(prepare)
+        _wait_for(
+            lambda: self.server.policy.mode == "kick",
+            description="режим kick",
+        )
+        offender.send_input(
+            protocol.make_input_frame(
+                0,
+                0,
+                set(),
+                claims=((welcome.client_id, 1000.0, 1000.0, 0.0, 0),),
+            )
+        )
+        rejected = _wait_for(
+            lambda: (offender.pump(0.01), offender.rejected)[1],
+            description="кик после порога desync",
+        )
+        self.assertEqual(rejected[1], "desync")
+
+
+@unittest.skipUnless(
+    _HAS_CRYPTOGRAPHY, "нужен пакет cryptography для тестового сертификата"
+)
+class _TlsServerTestBase(_ServerTestBase):
+    """Сервер с TLS и самоподписанным сертификатом для localhost."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tls_dir = tempfile.mkdtemp(prefix="pyengine-tls-")
+        cert_path, key_path = _write_self_signed_certificate(cls._tls_dir)
+        cls.cert_path = cert_path
+        cls.ssl_context = create_server_context(cert_path, key_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tls_dir, ignore_errors=True)
+
+    def trusted_context(self):
+        return create_client_context(self.cert_path)
+
+    def connect(self, name="player", **options):
+        options.setdefault("ssl_context", self.trusted_context())
+        options.setdefault("server_hostname", "localhost")
+        return super().connect(name, **options)
+
+
+class TlsIntegrationTests(_TlsServerTestBase):
+    def test_tls_client_joins_and_sees_world(self):
+        client, welcome = self.connect("secure")
+        self.assertEqual(welcome.client_id, 1)
+        _wait_for_object(client, welcome.client_id)
+        self.assertTrue(client.connection.tls)
+        self.assertFalse(client.connection.handshaking)
+
+    def test_input_and_snapshot_work_over_tls(self):
+        client, welcome = self.connect("secure")
+        _wait_for_object(client, welcome.client_id)
+        client.send_input(protocol.make_input_frame(0, 0, {"D"}))
+        _wait_for(
+            lambda: self.world.objects[welcome.client_id].x >= 1.0,
+            description="ввод принят по TLS",
+        )
+
+        def delta_arrived():
+            client.pump(0.005)
+            state = client.state.objects.get(welcome.client_id)
+            return state is not None and state.x > 0.5
+
+        _wait_for(delta_arrived, description="снапшот по TLS")
+
+    def test_insecure_client_can_skip_verification(self):
+        client, welcome = self.connect(
+            "insecure",
+            ssl_context=create_client_context(insecure=True),
+        )
+        _wait_for_object(client, welcome.client_id)
+
+    def test_plain_client_cannot_talk_to_tls_server(self):
+        with self.assertRaises((ConnectionError, TimeoutError, OSError)):
+            self.connect("plain", ssl_context=None)
+
+    def test_untrusted_certificate_is_rejected(self):
+        with self.assertRaises(TlsError):
+            self.connect("untrusted", ssl_context=create_client_context())
+
+
+class SceneControllerTests(unittest.TestCase):
+    def test_switch_rebuilds_roles_and_submits_apply(self):
+        import json
+        import tempfile
+        from net.hashes import compute_hashes
+        from server_main import SceneController
+
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with handle:
+            json.dump([], handle)
+        self.addCleanup(os.unlink, handle.name)
+
+        class Runtime:
+            scene_file = handle.name
+
+            def request(self, payload, timeout=2.0):
+                self.requested = payload
+                return {"scene": handle.name, "epoch": 4, "objects": 0}
+
+            def net_objects(self):
+                return [
+                    {
+                        "render_id": 10,
+                        "has_visual": True,
+                        "network": {
+                            "authority": "server",
+                            "replication": "all",
+                            "prediction": "owner",
+                        },
+                    },
+                    {
+                        "render_id": 30,
+                        "has_visual": True,
+                        "network": {
+                            "authority": "server",
+                            "replication": "all",
+                        },
+                    },
+                    {
+                        "render_id": 40,
+                        "has_visual": False,
+                        "network": {
+                            "authority": "server",
+                            "replication": "all",
+                            "prediction": "owner",
+                        },
+                    },
+                ]
+
+        class Server:
+            def __init__(self):
+                self.applied = None
+                self.paused = False
+
+            def begin_scene_switch(self):
+                self.paused = True
+
+            def cancel_scene_switch(self):
+                self.paused = False
+
+            def submit(self, callback):
+                callback()
+
+            def apply_scene(self, **kwargs):
+                self.applied = kwargs
+
+        runtime = Runtime()
+        server = Server()
+        controller = SceneController(runtime)
+        controller.attach(server)
+
+        ok, scene = controller.switch("load", handle.name)
+
+        self.assertTrue(ok)
+        self.assertEqual(scene, handle.name)
+        self.assertEqual(runtime.requested["action"], "load")
+        self.assertEqual(server.applied["epoch"], 4)
+        self.assertEqual(server.applied["owner_slots"], [10])
+        self.assertEqual(server.applied["replicated_ids"], [10, 30])
+        expected = compute_hashes(handle.name)
+        self.assertEqual(server.applied["scene_hash"], expected[0])
+        self.assertEqual(server.applied["scripts_hash"], expected[1])
+
+    def test_switch_error_cancels_pause(self):
+        from server_main import SceneController
+
+        class Runtime:
+            scene_file = "scene.json"
+
+            def request(self, payload, timeout=2.0):
+                return {"error": "плохой JSON"}
+
+        class Server:
+            paused = False
+
+            def begin_scene_switch(self):
+                self.paused = True
+
+            def cancel_scene_switch(self):
+                self.paused = False
+
+            def submit(self, callback):
+                callback()
+
+        server = Server()
+        controller = SceneController(Runtime())
+        controller.attach(server)
+
+        ok, error = controller.switch("reset")
+
+        self.assertFalse(ok)
+        self.assertIn("JSON", error)
+        self.assertFalse(server.paused)
 
 
 class ClaimAlignmentUnitTests(unittest.TestCase):
@@ -1483,6 +2338,42 @@ class ClaimAlignmentUnitTests(unittest.TestCase):
         self.assertEqual(correction.render_id, 1)
         self.assertEqual(correction.reason, int(CorrectionReason.DESYNC))
 
+    def test_frames_in_flight_after_correction_are_silent(self):
+        self._push(1, (0.0, 0.0, 0.0))
+        self._tick(1)
+
+        self._push(2, (999.0, -999.0, 0.0))
+        self._tick(2)
+        self.assertEqual(len(self.sent), 1)
+
+        # Кадры, отправленные до получения коррекции, ещё в пути и описывают
+        # прежнее расхождение.  Это не новые нарушения: иначе на каждый такой
+        # кадр уходила бы ещё одна коррекция.
+        for seq in (3, 4, 5):
+            self._push(seq, (999.0, -999.0, 0.0))
+            self._tick(seq)
+
+        self.assertEqual(self.session.desyncs, 1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_claims_are_checked_again_after_grace(self):
+        self._push(1, (0.0, 0.0, 0.0))
+        self._tick(1)
+        self._push(2, (999.0, -999.0, 0.0))
+        self._tick(2)
+
+        # Окно ожидания истекло, а клиент так и не принял коррекцию: снова
+        # считаем расхождение и отправляем следующую.
+        grace = self.session.correction_grace_tick
+        self._push(3, (999.0, -999.0, 0.0))
+        for tick in range(3, grace + 2):
+            if tick != 3:
+                self._push(tick, (999.0, -999.0, 0.0))
+            self._tick(tick)
+
+        self.assertEqual(self.session.desyncs, 2)
+        self.assertEqual(len(self.sent), 2)
+
 
 class ServerPlayerLimitTests(_ServerTestBase):
     max_players = 1
@@ -1499,6 +2390,240 @@ class ServerPlayerLimitTests(_ServerTestBase):
 
     def test_max_players_is_not_hardcoded(self):
         self.assertEqual(self.server.max_players, 1)
+
+
+class _FakeEventConnection:
+    def __init__(self):
+        self.closed = False
+        self.sent = []
+        self.peer = "test"
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.dropped = 0
+
+    def send_payload(self, payload, *, droppable=False):
+        self.sent.append(payload)
+        return True
+
+
+class ServerScriptEventLimitTests(unittest.TestCase):
+    """Адресные события и общий лимит событий серверных скриптов."""
+
+    def setUp(self):
+        self.server = GameServer("127.0.0.1", 0, verbose=False)
+        self.addCleanup(self.server._close_listener)
+
+    def add_session(self, client_id=7):
+        connection = _FakeEventConnection()
+        session = types.SimpleNamespace(
+            client_id=client_id,
+            name="player",
+            connection=connection,
+            ready=True,
+            rtt_us=0,
+            desyncs=0,
+            violations=0,
+            claims_checked=0,
+            last_error="",
+            input_queue=types.SimpleNamespace(pending=0),
+            last_ack_tick=0,
+            last_executed_seq=0,
+            commands_received=0,
+            sent_snapshots=0,
+        )
+        self.server.sessions[connection] = session
+        self.server.by_id[client_id] = session
+        return connection
+
+    def test_broadcast_and_targeted_event_update_counters(self):
+        connected = self.add_session(7)
+
+        self.assertEqual(self.server.broadcast_event("all", {"x": 1}), 1)
+        self.assertEqual(self.server.send_event_to(7, "one", {"y": 2}), 1)
+        self.assertEqual(self.server.send_event_to(99, "lost", {}), 0)
+
+        self.assertEqual(len(connected.sent), 2)
+        stats = self.server.stats()
+        self.assertEqual(stats["script_events_sent"], 2)
+        self.assertEqual(stats["script_events_dropped"], 0)
+        self.assertEqual(
+            stats["script_events_limit"], MAX_SCRIPT_EVENTS_PER_SEC
+        )
+
+    def test_limit_drops_excess_and_counts(self):
+        connected = self.add_session(7)
+        self.server._script_event_window_start = time.monotonic()
+        self.server._script_events_in_window = MAX_SCRIPT_EVENTS_PER_SEC
+
+        self.assertEqual(self.server.broadcast_event("all", {}), 0)
+        self.assertEqual(self.server.send_event_to(7, "one", {}), 0)
+
+        self.assertEqual(connected.sent, [])
+        self.assertEqual(self.server.script_events_dropped, 2)
+        self.assertEqual(self.server.script_events_sent, 0)
+
+    def test_new_window_resets_limit(self):
+        start = 100.0
+        self.server._script_event_window_start = start
+        self.server._script_events_in_window = MAX_SCRIPT_EVENTS_PER_SEC
+
+        self.assertFalse(self.server._allow_script_event(now=start))
+        self.assertTrue(self.server._allow_script_event(now=start + 1.5))
+        self.assertEqual(self.server._script_events_in_window, 1)
+
+
+class WaitSceneTests(unittest.TestCase):
+    """Старт сервера не должен брать неполный срез реестра Stream.
+
+    Реестр заполняется по объекту, а поток очереди уже отвечает на запросы:
+    ``stats`` может показать итоговое число объектов, когда список сетевых
+    ролей ещё пуст.  Потерянный на старте слот владельца не восстановится.
+    """
+
+    @staticmethod
+    def make_scene(directory, networked):
+        import json
+        import os
+
+        objects = []
+        for index in range(networked):
+            objects.append({
+                "object_type": "dynamic_object",
+                "id": {
+                    "name": f"player{index + 1}",
+                    "class": "probe",
+                    "type": "dynamic_object",
+                },
+                "visual": {"sprite": "None", "position": [0, 0]},
+                "scripting": {
+                    "scripts": [],
+                    "network": {
+                        "authority": "server",
+                        "replication": "all",
+                        "prediction": "owner",
+                        "input": "owner",
+                    },
+                },
+            })
+        objects.append({
+            "object_type": "static_object",
+            "id": {"name": "marker", "class": "Marker", "type": "static_object"},
+            "visual": {"sprite": "None", "position": [0, 0]},
+        })
+        path = os.path.join(directory, "scene.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(objects, handle)
+        return path
+
+    def test_partial_registry_is_not_returned(self):
+        import shutil
+        import tempfile
+
+        from server_main import _expected_network_object_count, _wait_scene
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        scene_path = self.make_scene(directory, 2)
+
+        full = [
+            {
+                "render_id": 1,
+                "has_visual": True,
+                "network": {
+                    "authority": "server",
+                    "replication": "all",
+                    "prediction": "owner",
+                    "input": "owner",
+                },
+            },
+            {
+                "render_id": 2,
+                "has_visual": True,
+                "network": {
+                    "authority": "server",
+                    "replication": "all",
+                    "prediction": "owner",
+                    "input": "owner",
+                },
+            },
+        ]
+
+        class FakeRuntime:
+            scene_file = scene_path
+            worker_ready = [True]
+
+            def __init__(self):
+                self.polls = 0
+
+            def request(self, payload, timeout=2.0):
+                self.polls += 1
+                return {"objects": 3}
+
+            def net_objects(self):
+                # Счётчик уже итоговый, а роли ещё не видны; затем половина.
+                if self.polls <= 1:
+                    return []
+                if self.polls == 2:
+                    return full[:1]
+                return list(full)
+
+        runtime = FakeRuntime()
+        self.assertEqual(_expected_network_object_count(scene_path), 2)
+
+        objects = _wait_scene(runtime, timeout=5.0)
+
+        self.assertEqual([item["render_id"] for item in objects], [1, 2])
+        self.assertGreaterEqual(runtime.polls, 3)
+
+    def test_scene_without_network_objects_returns_immediately(self):
+        import shutil
+        import tempfile
+
+        from server_main import _wait_scene
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        scene_path = self.make_scene(directory, 0)
+
+        class FakeRuntime:
+            scene_file = scene_path
+            worker_ready = [True]
+
+            def request(self, payload, timeout=2.0):
+                return {"objects": 1}
+
+            def net_objects(self):
+                return []
+
+        self.assertEqual(_wait_scene(FakeRuntime(), timeout=5.0), [])
+
+    def test_unreadable_scene_falls_back_to_stable_registry(self):
+        import tempfile
+
+        from server_main import _expected_network_object_count, _wait_scene
+
+        with tempfile.TemporaryDirectory() as directory:
+            missing = os.path.join(directory, "nope.json")
+
+        self.assertIsNone(_expected_network_object_count(missing))
+
+        full = [{"render_id": 4, "has_visual": True, "network": {}}]
+
+        class FakeRuntime:
+            scene_file = missing
+            worker_ready = [True]
+
+            def request(self, payload, timeout=2.0):
+                return {"objects": 5}
+
+            def net_objects(self):
+                return list(full)
+
+        started = time.monotonic()
+        objects = _wait_scene(FakeRuntime(), timeout=5.0)
+        self.assertEqual(objects, full)
+        # Ждать пришлось только «стабилизацию» реестра, не весь таймаут.
+        self.assertLess(time.monotonic() - started, 4.0)
 
 
 if __name__ == "__main__":
