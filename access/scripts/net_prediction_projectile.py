@@ -11,6 +11,8 @@ import math
 
 from pyengine import *
 
+from access.scripts.net_prediction_bullet import HIT_SOUND
+
 
 class net_prediction_projectile(script):
 
@@ -22,8 +24,11 @@ class net_prediction_projectile(script):
         visual = self.GameObject.Visual
         self._heading = float(visual.rotation) if visual is not None else 0.0
         self._age = 0.0
+        self._done = False
 
     def fixed_update(self):
+        if self._done:
+            return
         visual = self.GameObject.Visual
         if visual is None:
             return
@@ -47,4 +52,9 @@ class net_prediction_projectile(script):
 
         self._age += FIXED_DT
         if self._age >= self.LIFETIME:
+            # Сервер рассылает звук всем; клиент-владелец не дублирует его
+            # локально.  В одиночной игре сервера нет, поэтому играем сами.
+            if self.Net.is_server or self.Net.is_solo:
+                self.Audio.play(HIT_SOUND, volume=0.55)
+            self._done = True
             self.GameObject.remove()

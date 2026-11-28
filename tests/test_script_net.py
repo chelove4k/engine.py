@@ -12,6 +12,7 @@ import queue
 import sys
 import types
 import unittest
+import wave
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1032,6 +1033,34 @@ class AudioManagerTests(unittest.TestCase):
         self.assertTrue(sound.volumes)
 
 
+class DemoSoundAssetTests(unittest.TestCase):
+    """Демо-скрипты ссылаются на существующие корректные WAV-файлы."""
+
+    @property
+    def root(self):
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def test_sound_files_are_valid_wav(self):
+        for name in ("shot.wav", "hit.wav"):
+            path = os.path.join(
+                self.root, "access", "resources", "sounds", name
+            )
+            with wave.open(path, "rb") as handle:
+                self.assertEqual(handle.getnchannels(), 1)
+                self.assertEqual(handle.getsampwidth(), 2)
+                self.assertGreaterEqual(handle.getframerate(), 22050)
+                self.assertGreater(handle.getnframes(), 0)
+
+    def test_demo_scripts_use_the_sound_assets(self):
+        bullet = os.path.join(
+            self.root, "access", "scripts", "net_prediction_bullet.py"
+        )
+        with open(bullet, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("access/resources/sounds/shot.wav", source)
+        self.assertIn("access/resources/sounds/hit.wav", source)
+
+
 class RenderEngineEventTests(unittest.TestCase):
     class FakeAudio:
         def __init__(self):
@@ -1297,10 +1326,23 @@ class PredictionDemoScriptTests(unittest.TestCase):
             def remove(self):
                 self.removed = True
 
+        class Net:
+            is_server = True
+            is_solo = False
+
+        class Audio:
+            def __init__(self):
+                self.calls = []
+
+            def play(self, path, **kwargs):
+                self.calls.append((path, kwargs))
+
         class Probe(cls):
             def __init__(self):
                 self.GameObject = GameObject()
                 self._pressed = frozenset()
+                self.Net = Net()
+                self.Audio = Audio()
 
             def get_pressed_keys(self):
                 return self._pressed
@@ -1318,6 +1360,9 @@ class PredictionDemoScriptTests(unittest.TestCase):
         for _ in range(steps):
             cls.fixed_update(probe)
         self.assertTrue(probe.GameObject.removed)
+        # Звук окончания жизни — один раз и только на сервере/solo.
+        self.assertEqual(len(probe.Audio.calls), 1)
+        self.assertTrue(probe.Audio.calls[0][0].endswith("hit.wav"))
 
     def test_manager_spawns_predicted_bullet_with_cooldown(self):
         module = self.load("net_prediction_manager")
@@ -1332,9 +1377,17 @@ class PredictionDemoScriptTests(unittest.TestCase):
             def spawn_for(self, client_id, data):
                 self.calls.append((client_id, data))
 
+        class Audio:
+            def __init__(self):
+                self.calls = []
+
+            def play(self, path, **kwargs):
+                self.calls.append((path, kwargs))
+
         class Probe(cls):
             def __init__(self):
                 self.Net = Net()
+                self.Audio = Audio()
                 self._serial = 0
                 self._last_shot = {}
 
@@ -1348,6 +1401,8 @@ class PredictionDemoScriptTests(unittest.TestCase):
         cls.on_client_command(probe, event)
 
         self.assertEqual(len(probe.Net.calls), 1)
+        self.assertEqual(len(probe.Audio.calls), 1)
+        self.assertTrue(probe.Audio.calls[0][0].endswith("shot.wav"))
         client_id, data = probe.Net.calls[0]
         self.assertEqual(client_id, 3)
         self.assertEqual(
@@ -1357,10 +1412,45 @@ class PredictionDemoScriptTests(unittest.TestCase):
         # Повтор в пределах кулдауна отбрасывается.
         cls.on_client_command(probe, event)
         self.assertEqual(len(probe.Net.calls), 1)
+        self.assertEqual(len(probe.Audio.calls), 1)
 
         event.time = 10.5
         cls.on_client_command(probe, event)
         self.assertEqual(len(probe.Net.calls), 2)
+        self.assertEqual(len(probe.Audio.calls), 2)
+
+    def test_solo_shot_plays_sound(self):
+        from pyengine import Vector2
+
+        module = self.load("net_prediction_player")
+        cls = module.net_prediction_player
+        created = []
+        sounds = []
+        original = module.create_object
+        module.create_object = created.append
+        self.addCleanup(setattr, module, "create_object", original)
+
+        class Net:
+            is_solo = True
+            is_client = False
+            player_id = 7
+
+        class Audio:
+            def play(self, path, **kwargs):
+                sounds.append((path, kwargs))
+
+        probe = cls.__new__(cls)
+        probe.Net = Net()
+        probe.Audio = Audio()
+        probe.Mouse = types.SimpleNamespace(
+            position=Vector2(10.0, 0.0)
+        )
+        probe._serial = 5
+        probe._spawn_local(Vector2(0.0, 0.0))
+
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(sounds), 1)
+        self.assertTrue(sounds[0][0].endswith("shot.wav"))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import math
 
 from pyengine import *
 
-from access.scripts.net_prediction_bullet import projectile_data
+from access.scripts.net_prediction_bullet import SHOT_SOUND, projectile_data
 
 
 class net_prediction_player(script):
@@ -90,3 +90,6 @@ class net_prediction_player(script):
             create_object(data)
         except Exception as error:
             print(f"[prediction-demo] не создать снаряд: {error}")
+            return
+        # В одиночной игре сервера нет: звук играет локальный рендерер.
+        self.Audio.play(SHOT_SOUND, volume=0.7)

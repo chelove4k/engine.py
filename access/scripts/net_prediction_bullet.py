@@ -11,6 +11,11 @@ import math
 SPRITE = "access/resources/img.png"
 SCRIPT = "access/scripts/net_prediction_projectile.py"
 
+# Звуковые события демо.  Пути общие для сервера и клиента: сервер рассылает
+# их всем, поэтому владелец снаряда не проигрывает выстрел второй раз сам.
+SHOT_SOUND = "access/resources/sounds/shot.wav"
+HIT_SOUND = "access/resources/sounds/hit.wav"
+
 # Насколько ствол вынесен вперёд от центра игрока.
 MUZZLE_OFFSET = 30.0
 

@@ -574,12 +574,16 @@ def start(self):
     self.Audio.play_music("access/resources/theme.ogg", volume=0.6)
 
 def on_trigger_enter(self, event):
-    self.Audio.play("access/resources/hit.wav", volume=0.9)
+    self.Audio.play("access/resources/sounds/hit.wav", volume=0.9)
 
 def on_client_command(self, event):
     if event.name == "shoot":
-        self.Audio.play("access/resources/shot.wav", pan=-0.5)
+        self.Audio.play("access/resources/sounds/shot.wav", pan=-0.5)
 ```
+
+В комплекте есть готовые эффекты `access/resources/sounds/shot.wav` и
+`hit.wav`; их можно заменить своими файлами или пересоздать командой
+`python tools/gen_sounds.py --force`.
 
 | API | Описание |
 | --- | --- |

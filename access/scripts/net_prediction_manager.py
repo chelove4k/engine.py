@@ -7,7 +7,7 @@
 
 from pyengine import *
 
-from access.scripts.net_prediction_bullet import projectile_data
+from access.scripts.net_prediction_bullet import SHOT_SOUND, projectile_data
 
 
 class net_prediction_manager(script):
@@ -46,3 +46,6 @@ class net_prediction_manager(script):
             )
         except Exception as error:
             print(f"[prediction-demo] spawn_for упал: {error}")
+            return
+        # Серверный звук уходит всем клиентам одним EVENT-сообщением.
+        self.Audio.play(SHOT_SOUND, volume=0.7)

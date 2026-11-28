@@ -491,6 +491,9 @@ CRC32 сцены и скриптов. При входе клиент и серв
 - `ScriptAudio` — скриптовый `self.Audio`: переводит вызовы в события
   `audio.play` / `audio.music` / `audio.stop*` и отправляет их через
   `ScriptNet`.
+- Демо-эффекты лежат в `access/resources/sounds/` и генерируются утилитой
+  `python tools/gen_sounds.py` (только стандартная библиотека); их можно
+  заменить любыми WAV/OGG с теми же именами.
 
 ### `net/engine_world.py`
 
