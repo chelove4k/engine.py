@@ -40,6 +40,7 @@ from config import (
     WORKER_READY_TIMEOUT,
 )
 from memory_lib import ObjectCache, ValueCache
+from prefabs import resolve_prefab
 from net.config import (
     DEFAULT_ANTICHEAT,
     DEFAULT_HOST,
@@ -616,6 +617,10 @@ def _expected_network_object_count(scene_file) -> int | None:
     for item in scene:
         if not isinstance(item, dict):
             continue
+        try:
+            item = resolve_prefab(item)
+        except (TypeError, ValueError):
+            return None
         scripting = item.get("scripting")
         if isinstance(scripting, dict) and isinstance(
             scripting.get("network"), dict

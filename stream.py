@@ -21,6 +21,7 @@ from config import (
     unpack_pressed_keys,
 )
 from pyengine import GameObject
+from prefabs import resolve_prefab
 from scene import (
     OBJECT_TYPE_RULES,
     custom_component_names,
@@ -416,6 +417,7 @@ class Stream:
         objects = []
         for index, data in enumerate(scene):
             try:
+                data = resolve_prefab(data)
                 validate_object_data(data)
                 objects.append(GameObject(data, deps=dependencies))
             except Exception as error:
@@ -2062,6 +2064,7 @@ class Stream:
         objects = []
         for index, data in enumerate(scene):
             try:
+                data = resolve_prefab(data)
                 validate_object_data(data)
                 objects.append(GameObject(data, deps=dependencies))
             except Exception as error:

@@ -36,6 +36,7 @@ from audio import ScriptAudio
 from caches import IdCache, VisualCache
 from memory_lib import FieldView, ValueCache
 from net.script_api import ScriptNet
+from prefabs import load_prefab, resolve_prefab
 from scene import (
     RESERVED_COMPONENT_PROPERTIES,
     component_specs_from_data,
@@ -1445,7 +1446,7 @@ def create_object(json_text, deps: dict | None = None):
         for index, item in enumerate(data):
             if not isinstance(item, dict):
                 raise TypeError(f"Элемент списка #{index} должен быть JSON-объектом")
-            item = copy.deepcopy(item)
+            item = resolve_prefab(copy.deepcopy(item))
             validate_object_data(item)
             prepared.append(item)
         objects = [GameObject(item, deps=deps) for item in prepared]
@@ -1455,7 +1456,7 @@ def create_object(json_text, deps: dict | None = None):
     if not isinstance(data, dict):
         raise TypeError("Описание объекта должно быть JSON-объектом или списком объектов")
 
-    data = copy.deepcopy(data)
+    data = resolve_prefab(copy.deepcopy(data))
     validate_object_data(data)
     return GameObject(data, deps=deps).register()
 
@@ -1799,6 +1800,11 @@ class script:
 
     def creat_object(self, json_text):
         return self.create_object(json_text)
+
+    def load_prefab(self, path):
+        """Читает префаб и возвращает шаблон объекта без регистрации."""
+
+        return load_prefab(path)
 
     def __request_stream(self, command, payload):
         """Отправить команду Stream и дождаться ответа по request_id."""

@@ -1,0 +1,14 @@
+{
+  "object_type": "static_object",
+  "visual": {
+    "sprite": "access/resources/img.png",
+    "position": [0, 0],
+    "scale": 1,
+    "rotation": 0,
+    "alpha": 1,
+    "layer": 1
+  },
+  "transform": {
+    "polygon": [[-16, -16], [16, -16], [16, 16], [-16, 16]]
+  }
+}

@@ -2520,6 +2520,44 @@ class WaitSceneTests(unittest.TestCase):
             json.dump(objects, handle)
         return path
 
+    def test_prefab_network_objects_are_counted(self):
+        import json
+        import os
+        import shutil
+        import tempfile
+
+        from server_main import _expected_network_object_count
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        prefab_path = os.path.join(directory, "player.json")
+        with open(prefab_path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "object_type": "dynamic_object",
+                "visual": {"sprite": "None", "position": [0, 0]},
+                "scripting": {
+                    "scripts": [],
+                    "network": {
+                        "authority": "server",
+                        "replication": "all",
+                        "prediction": "owner",
+                        "input": "owner",
+                    },
+                },
+            }, handle)
+        scene_path = os.path.join(directory, "scene.json")
+        with open(scene_path, "w", encoding="utf-8") as handle:
+            json.dump([{
+                "prefab": prefab_path,
+                "id": {
+                    "name": "player1",
+                    "class": "probe",
+                    "type": "dynamic_object",
+                },
+            }], handle)
+
+        self.assertEqual(_expected_network_object_count(scene_path), 1)
+
     def test_partial_registry_is_not_returned(self):
         import shutil
         import tempfile

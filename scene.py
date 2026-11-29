@@ -58,6 +58,7 @@ RESERVED_COMPONENT_PROPERTIES = frozenset({
     "Net", "Audio",
     "start", "update", "fixed_update", "stop", "is_pressed",
     "get_mouse_clicks", "find_object", "create_object", "creat_object",
+    "load_prefab",
     "on_trigger_enter", "on_trigger_exit", "dispatch_trigger_event",
     "on_client_command", "dispatch_client_command", "send_command",
     "on_event", "dispatch_event",

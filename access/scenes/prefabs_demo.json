@@ -1,0 +1,28 @@
+[
+  {
+    "prefab": "access/prefabs/crate.json",
+    "id": {"name": "crate_01", "class": "Crate", "type": "static_object"},
+    "visual": {"position": [-80, 0]}
+  },
+  {
+    "prefab": "access/prefabs/crate.json",
+    "id": {"name": "crate_02", "class": "Crate", "type": "static_object"},
+    "visual": {"position": [0, 0]}
+  },
+  {
+    "prefab": "access/prefabs/crate.json",
+    "id": {"name": "crate_03", "class": "Crate", "type": "static_object"},
+    "visual": {"position": [80, 0]}
+  },
+  {
+    "object_type": "camera",
+    "id": {"name": "main", "class": "Camera", "type": "camera"},
+    "visual": {
+      "sprite": "None",
+      "position": [0, 0],
+      "scale": 1,
+      "rotation": 0,
+      "alpha": 1
+    }
+  }
+]

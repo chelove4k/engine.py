@@ -5,6 +5,7 @@ import math
 import multiprocessing
 import os
 import queue
+import shutil
 import tempfile
 import threading
 import time
@@ -33,10 +34,12 @@ from pyengine import (
     _Camera,
     create_object,
     creat_object,
+    load_prefab,
     script,
     stash_stream_responses,
     take_stashed_stream_response,
 )
+from prefabs import collect_prefab_paths, resolve_prefab
 from scene import validate_object_data
 from stream import Stream
 from triggers import filter_matches, validate_trigger
@@ -1129,6 +1132,150 @@ class ValidationTests(unittest.TestCase):
         self.assertGreaterEqual(config["count"], 100)
         self.assertGreater(config["columns"], 0)
         self.assertFalse(config["per_object_scripts"])
+
+
+class PrefabTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    def write_json(self, name, data):
+        path = Path(self.directory) / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def base_prefab(self):
+        return {
+            "object_type": "static_object",
+            "visual": {
+                "sprite": "crate.png",
+                "position": [0, 0],
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+            "transform": {
+                "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]]
+            },
+            "rotate_on_click": {"degrees": 15},
+        }
+
+    def test_scene_instance_overrides_prefab_fields(self):
+        prefab_path = self.write_json("crate.json", self.base_prefab())
+
+        data = resolve_prefab({
+            "prefab": prefab_path,
+            "id": {"name": "crate_01", "class": "Crate"},
+            "visual": {"position": [12, 34]},
+            "rotate_on_click": {"degrees": 90},
+        })
+
+        self.assertNotIn("prefab", data)
+        self.assertEqual(data["id"], {"name": "crate_01", "class": "Crate"})
+        self.assertEqual(data["visual"]["sprite"], "crate.png")
+        self.assertEqual(data["visual"]["position"], [12, 34])
+        self.assertEqual(
+            data["transform"]["polygon"],
+            self.base_prefab()["transform"]["polygon"],
+        )
+        self.assertEqual(data["rotate_on_click"], {"degrees": 90})
+
+    def test_resolve_does_not_mutate_input(self):
+        prefab_path = self.write_json("crate.json", self.base_prefab())
+        source = {"prefab": prefab_path, "visual": {"position": [1, 2]}}
+
+        resolve_prefab(source)
+
+        self.assertEqual(source, {"prefab": prefab_path, "visual": {"position": [1, 2]}})
+
+    def test_nested_prefabs_are_merged(self):
+        base_path = self.write_json("base.json", self.base_prefab())
+        middle_path = self.write_json(
+            "middle.json",
+            {"prefab": base_path, "visual": {"scale": 2}},
+        )
+        top_path = self.write_json(
+            "top.json",
+            {"prefab": middle_path, "visual": {"position": [5, 6]}},
+        )
+
+        data = load_prefab(top_path)
+
+        self.assertEqual(data["visual"]["sprite"], "crate.png")
+        self.assertEqual(data["visual"]["scale"], 2)
+        self.assertEqual(data["visual"]["position"], [5, 6])
+
+    def test_prefab_cycle_is_rejected(self):
+        first = Path(self.directory) / "first.json"
+        second = Path(self.directory) / "second.json"
+        first.write_text(json.dumps({"prefab": str(second)}), encoding="utf-8")
+        second.write_text(json.dumps({"prefab": str(first)}), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "Циклическая ссылка"):
+            load_prefab(str(first))
+
+    def test_missing_and_non_object_prefabs_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "не найден"):
+            load_prefab(str(Path(self.directory) / "missing.json"))
+
+        path = Path(self.directory) / "list.json"
+        path.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(TypeError, "JSON-объект"):
+            load_prefab(str(path))
+
+    def test_collect_prefab_paths_includes_nested_files_once(self):
+        base_path = self.write_json("base.json", self.base_prefab())
+        top_path = self.write_json(
+            "top.json",
+            {"prefab": base_path, "visual": {"scale": 2}},
+        )
+
+        found = collect_prefab_paths([
+            {"prefab": top_path, "id": {"name": "a", "class": "A"}},
+            {"prefab": top_path, "id": {"name": "b", "class": "A"}},
+        ])
+
+        self.assertEqual(
+            {str(path) for path in found},
+            {str(Path(base_path).resolve()), str(Path(top_path).resolve())},
+        )
+
+    def test_script_helper_reads_prefab(self):
+        prefab_path = self.write_json("crate.json", self.base_prefab())
+
+        template = script.__new__(script).load_prefab(prefab_path)
+
+        self.assertEqual(template["visual"]["sprite"], "crate.png")
+
+    def test_prefabs_demo_scene_is_valid(self):
+        scene_path = PROJECT_DIR / "access" / "scenes" / "prefabs_demo.json"
+        with scene_path.open(encoding="utf-8") as scene_file:
+            scene = json.load(scene_file)
+
+        self.assertEqual(len(scene), 4)
+        for item in scene:
+            validate_object_data(resolve_prefab(item))
+
+    def test_prefab_content_changes_scene_hash(self):
+        from net.hashes import compute_hashes
+
+        prefab_path = self.write_json("crate.json", self.base_prefab())
+        scene_path = Path(self.directory) / "scene.json"
+        scene_path.write_text(
+            json.dumps([{
+                "prefab": prefab_path,
+                "id": {"name": "crate_01", "class": "Crate"},
+            }]),
+            encoding="utf-8",
+        )
+
+        before = compute_hashes(str(scene_path))
+        changed = self.base_prefab()
+        changed["visual"]["position"] = [99, 99]
+        Path(prefab_path).write_text(json.dumps(changed), encoding="utf-8")
+        after = compute_hashes(str(scene_path))
+
+        self.assertNotEqual(before[0], after[0])
 
 
 class MemoryCacheTests(unittest.TestCase):
@@ -3201,6 +3348,38 @@ class CreateObjectTests(CacheTestCase):
         self.assertEqual(identity.get(0, "name"), "wall")
         self.assertEqual([m["command"] for m in requests.messages], ["register"])
 
+    def test_create_from_prefab_merges_overrides(self):
+        visual, identity = self.make_caches()
+        deps, requests, _ = self.make_deps(visual, identity)
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with handle:
+            json.dump({
+                "object_type": "static_object",
+                "visual": {
+                    "sprite": "crate.png",
+                    "position": [0, 0],
+                    "scale": 1,
+                    "rotation": 0,
+                    "alpha": 1,
+                },
+            }, handle)
+        self.addCleanup(os.unlink, handle.name)
+
+        game_object = create_object({
+            "prefab": handle.name,
+            "id": {"name": "crate", "class": "Crate"},
+            "visual": {"position": [7, 8]},
+        }, deps=deps)
+
+        self.assertEqual(identity.get(0, "name"), "crate")
+        self.assertEqual(game_object.dict_data["visual"]["position"], [7, 8])
+        self.assertEqual(game_object.dict_data["visual"]["sprite"], "crate.png")
+        self.assertEqual(
+            [m["command"] for m in requests.messages], ["register", "render"]
+        )
+
     def test_top_level_component_is_registered_with_direct_properties(self):
         visual, identity = self.make_caches()
         deps, requests, _ = self.make_deps(visual, identity)
@@ -3913,6 +4092,36 @@ class SceneSwitchTests(CacheTestCase):
         self.assertEqual(payload["scene"], target)
         self.assertEqual(self.registered_names(stream_object), ["target"])
         self.assertEqual(stream_object._scene_path, Path(target))
+
+    def test_scene_load_expands_prefabs(self):
+        stream_object, _, _, _responses, _renders = self.make_stream()
+        prefab = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with prefab:
+            json.dump({
+                "object_type": "static_object",
+                "visual": {
+                    "sprite": "crate.png",
+                    "position": [0, 0],
+                    "scale": 1,
+                    "rotation": 0,
+                    "alpha": 1,
+                },
+            }, prefab)
+        self.addCleanup(os.unlink, prefab.name)
+        path = self.write_scene([{
+            "prefab": prefab.name,
+            "id": {"name": "crate", "class": "Crate"},
+            "visual": {"position": [4, 5]},
+        }])
+
+        objects = stream_object._Stream__read_scene_objects(path)
+
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(objects[0].dict_data["id"]["name"], "crate")
+        self.assertEqual(objects[0].dict_data["visual"]["position"], [4, 5])
+        self.assertEqual(objects[0].dict_data["visual"]["sprite"], "crate.png")
 
     def test_bad_scene_path_keeps_current_scene(self):
         stream_object, _, _, responses, _renders = self.make_stream()
