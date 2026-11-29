@@ -8,9 +8,11 @@ from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     EditorDocument,
+    filter_assets,
     make_object,
     make_object_from_form,
     project_relative,
+    scan_access_assets,
 )
 from prefabs import resolve_prefab
 from scene import validate_object_data
@@ -241,19 +243,96 @@ class EditorDocumentTests(EditorTestCase):
             )
             self.assertEqual(data["visual"]["position"], [3.0, 4.0])
 
+    def test_make_object_with_scripts_adds_scripting(self):
+        for object_type in ("static_object", "dynamic_object", "manager"):
+            data = make_object(
+                object_type,
+                "probe",
+                "Probe",
+                scripts=["access/scripts/probe.py"],
+            )
+            validate_object_data(data)
+            self.assertEqual(
+                data["scripting"]["scripts"],
+                ["access/scripts/probe.py"],
+                object_type,
+            )
+
+        # Без скриптов у визуальных объектов нет пустого блока scripting.
+        for object_type in ("static_object", "dynamic_object"):
+            data = make_object(object_type, "probe", "Probe")
+            self.assertNotIn("scripting", data, object_type)
+
+    def test_make_object_from_form_reads_scripts(self):
+        static = make_object_from_form("static_object", {
+            "name": "probe",
+            "class": "Probe",
+            "x": "1",
+            "y": "2",
+            "scripts": "access/scripts/a.py, access/scripts/b.py",
+        })
+        validate_object_data(static)
+        self.assertEqual(
+            static["scripting"]["scripts"],
+            ["access/scripts/a.py", "access/scripts/b.py"],
+        )
+
+        manager = make_object_from_form("manager", {
+            "name": "director",
+            "class": "Director",
+            "scripts": "access/scripts/director.py",
+        })
+        validate_object_data(manager)
+        self.assertEqual(
+            manager["scripting"]["scripts"],
+            ["access/scripts/director.py"],
+        )
+
+    def test_set_components_adds_and_removes_without_losing_properties(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+                "rotate_on_click": {"degrees": 90},
+            },
+        ])
+
+        self.assertFalse(document.set_components(0, ["rotate_on_click"]))
+        self.assertTrue(
+            document.set_components(0, ["rotate_on_click", "stress_mover"])
+        )
+        entry = document.entry(0)
+        self.assertEqual(entry["rotate_on_click"], {"degrees": 90})
+        self.assertEqual(entry["stress_mover"], {})
+
+        self.assertTrue(document.set_components(0, []))
+        self.assertNotIn("rotate_on_click", document.entry(0))
+        self.assertNotIn("stress_mover", document.entry(0))
+
+        with self.assertRaises(ValueError):
+            document.set_components(0, ["bad-name"])
+        with self.assertRaises(ValueError):
+            document.set_components(0, ["visual"])
+
     def test_object_form_fields_cover_every_type(self):
         self.assertEqual(set(OBJECT_FORM_FIELDS), set(OBJECT_TYPES))
 
         common = ("name", "class", "x", "y", "layer", "sprite")
-        for object_type in ("static_object", "dynamic_object", "camera"):
-            self.assertEqual(OBJECT_FORM_FIELDS[object_type], common)
+        with_scripts = common + ("scripts",)
+        for object_type in ("static_object", "dynamic_object"):
+            self.assertEqual(OBJECT_FORM_FIELDS[object_type], with_scripts)
+        self.assertEqual(OBJECT_FORM_FIELDS["camera"], common)
         self.assertEqual(
             OBJECT_FORM_FIELDS["background_object"],
             ("x", "y", "layer", "sprite"),
         )
         self.assertEqual(
             OBJECT_FORM_FIELDS["manager"],
-            ("name", "class"),
+            ("name", "class", "scripts"),
         )
         self.assertEqual(
             OBJECT_FORM_FIELDS["trigger_object"],
@@ -599,6 +678,52 @@ class EditorDocumentTests(EditorTestCase):
         document = EditorDocument.load(self.write_json("scene.json", [instance]))
 
         self.assertEqual(document.view(0), resolve_prefab(instance))
+
+
+class AssetScanTests(EditorTestCase):
+    def test_scan_finds_scripts_components_and_images(self):
+        root = Path(self.directory) / "access"
+        (root / "scripts" / "nested").mkdir(parents=True)
+        (root / "components" / "nested").mkdir(parents=True)
+        (root / "resources").mkdir(parents=True)
+        (root / "scripts" / "main.py").write_text("", encoding="utf-8")
+        (root / "scripts" / "nested" / "npc.py").write_text("", encoding="utf-8")
+        (root / "components" / "spin.py").write_text("", encoding="utf-8")
+        (root / "components" / "nested" / "inner.py").write_text(
+            "", encoding="utf-8"
+        )
+        (root / "resources" / "sprite.PNG").write_text("", encoding="utf-8")
+        (root / "notes.txt").write_text("", encoding="utf-8")
+
+        assets = scan_access_assets(root)
+
+        self.assertEqual(
+            {Path(path).name for path in assets["scripts"]},
+            {"main.py", "npc.py", "spin.py", "inner.py"},
+        )
+        self.assertEqual(
+            [Path(path).name for path in assets["components"]],
+            ["spin.py"],
+        )
+        self.assertEqual(
+            [Path(path).name for path in assets["images"]],
+            ["sprite.PNG"],
+        )
+
+    def test_filter_assets_matches_every_word(self):
+        paths = [
+            "access/scripts/npc.py",
+            "access/resources/spin.png",
+            "access/components/spin.py",
+        ]
+
+        self.assertEqual(filter_assets(paths, ""), paths)
+        self.assertEqual(
+            filter_assets(paths, "spin"),
+            ["access/resources/spin.png", "access/components/spin.py"],
+        )
+        self.assertEqual(filter_assets(paths, "npc py"), ["access/scripts/npc.py"])
+        self.assertEqual(filter_assets(paths, "missing"), [])
 
 
 def index_offset(object_type):

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from pathlib import Path
 
 import arcade
 
@@ -27,9 +28,12 @@ from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     EditorDocument,
+    filter_assets,
     make_object_from_form,
     project_relative,
+    scan_access_assets,
 )
+from scene import ENGINE_FIELDS, OBJECT_TYPE_RULES, custom_component_names
 
 WINDOW_TITLE = "pyengine · редактор сцен"
 WINDOW_WIDTH = 1500
@@ -106,7 +110,15 @@ CONSTRUCTOR_FIELD_LABELS = {
 }
 
 CONSTRUCTOR_W = 620
-CONSTRUCTOR_H = 520
+CONSTRUCTOR_H = 640
+
+ASSET_PICKER_W = 760
+ASSET_PICKER_H = 600
+GALLERY_W = 1040
+GALLERY_H = 700
+GALLERY_TILE_W = 196
+GALLERY_TILE_H = 154
+GALLERY_GAP = 12
 
 
 def _is_no_sprite(path) -> bool:
@@ -181,6 +193,8 @@ class SceneEditor(arcade.Window):
         self._edit = None
         self._prompt = None
         self._picker = None
+        self._asset_picker = None
+        self._gallery = None
         self._constructor = None
         self._help = False
         self._ctrl_down = False
@@ -493,6 +507,10 @@ class SceneEditor(arcade.Window):
             self._draw_prompt()
         if self._constructor is not None:
             self._draw_constructor()
+        if self._asset_picker is not None:
+            self._draw_asset_picker()
+        if self._gallery is not None:
+            self._draw_gallery()
 
         if self._screenshot_path is not None:
             image = arcade.get_image()
@@ -758,13 +776,14 @@ class SceneEditor(arcade.Window):
         view = self.doc.view(index)
         rows = []
 
-        def add(key, label, value, apply=None, path=None):
+        def add(key, label, value, apply=None, path=None, on_pick=None):
             rows.append({
                 "key": key,
                 "label": label,
                 "value": value,
                 "apply": apply,
                 "path": path,
+                "on_pick": on_pick,
             })
 
         object_type = str(view.get("object_type", "?"))
@@ -812,10 +831,16 @@ class SceneEditor(arcade.Window):
                 lambda text: self._set_number(index, ("visual", "layer"), text),
                 ("visual", "layer"),
             )
+            sprite = str(visual.get("sprite", ""))
             add(
-                "sprite", "Спрайт", str(visual.get("sprite", "")),
-                lambda text: self.doc.set_field(index, ("visual", "sprite"), text),
-                ("visual", "sprite"),
+                "sprite", "Спрайт", sprite,
+                path=("visual", "sprite"),
+                on_pick=lambda value=sprite: self._open_sprite_gallery(
+                    value,
+                    lambda chosen: self.doc.set_field(
+                        index, ("visual", "sprite"), chosen
+                    ),
+                ),
             )
 
         trigger = view.get("trigger")
@@ -857,17 +882,26 @@ class SceneEditor(arcade.Window):
                 )
 
         scripting = view.get("scripting")
-        if isinstance(scripting, dict):
-            scripts = scripting.get("scripts") or []
-            add(
-                "scripts", "Скрипты", ", ".join(str(path) for path in scripts),
-                lambda text: self.doc.set_field(
-                    index, ("scripting", "scripts"),
-                    [part.strip() for part in text.split(",") if part.strip()],
-                ),
-                ("scripting", "scripts"),
+        supports_scripting = "scripting" in OBJECT_TYPE_RULES.get(
+            object_type, {}
+        ).get("allowed", ())
+        if isinstance(scripting, dict) or supports_scripting:
+            scripts = (
+                list(scripting.get("scripts") or ())
+                if isinstance(scripting, dict) else []
             )
-            network = scripting.get("network")
+            add(
+                "scripts", "Скрипты",
+                ", ".join(str(path) for path in scripts),
+                path=("scripting", "scripts"),
+                on_pick=lambda current=scripts: self._open_scripts_picker(
+                    current,
+                    lambda values: self.doc.set_field(
+                        index, ("scripting", "scripts"), values
+                    ),
+                ),
+            )
+            network = scripting.get("network") if isinstance(scripting, dict) else None
             if isinstance(network, dict):
                 add(
                     "network", "Сеть",
@@ -875,22 +909,22 @@ class SceneEditor(arcade.Window):
                 )
 
         components = [
-            name for name in view
-            if isinstance(name, str)
-            and not name.startswith("_")
-            and name not in {
-                "object_type", "id", "visual", "scripting", "transform",
-                "trigger", "components", "prefab",
-            }
+            name for name in custom_component_names(view)
+            if name != "prefab"
         ]
-        if components:
-            add("components", "Компоненты", ", ".join(components))
+        add(
+            "components", "Компоненты", ", ".join(components) or "—",
+            on_pick=lambda current=components: self._open_components_picker(
+                index, current
+            ),
+        )
 
         prefab = self.doc.prefab_path(index)
         if prefab:
             add("prefab", "Префаб", prefab)
 
         return rows
+
 
     def _draw_inspector(self):
         width, height = self.width, self.height
@@ -931,7 +965,9 @@ class SceneEditor(arcade.Window):
             row_bottom = y - ROW_H
             if row_bottom < STATUS_H:
                 break
-            editable = row["apply"] is not None
+            editable = (
+                row["apply"] is not None or row.get("on_pick") is not None
+            )
             hovered = (
                 left <= self._mouse[0] <= width
                 and row_bottom <= self._mouse[1] <= row_top
@@ -1267,6 +1303,315 @@ class SceneEditor(arcade.Window):
             )
             picker["row_rects"].append((row_bottom, row_top, item_index))
 
+    def _draw_asset_picker(self):
+        self._modal_background()
+        state = self._asset_picker
+        width = min(ASSET_PICKER_W, self.width - 60)
+        height = min(ASSET_PICKER_H, self.height - 80)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        top = bottom + height
+
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+        self.text(
+            state["title"], left + 22, top - 24, COL_TEXT, 15, bold=True
+        )
+        self.text(
+            f"Найдено: {len(state['filtered'])} · выбрано: "
+            f"{len(state['selected'])} · Пробел — отметить · Enter — применить",
+            left + 22, top - 50, COL_MUTED, 11,
+        )
+
+        search_top = top - 82
+        search_bottom = search_top - 30
+        arcade.draw_lbwh_rectangle_filled(
+            left + 22, search_bottom, width - 44, 30, COL_BG
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left + 22, search_bottom, width - 44, 30,
+            COL_ACCENT if state.get("search_focus") else COL_BORDER, 1,
+        )
+        state["search_rect"] = (
+            left + 22, search_bottom, left + width - 22, search_top,
+        )
+        self.text("Поиск:", left + 32, search_bottom + 15, COL_DIM, 11, anchor_y="center")
+        self.text(
+            self._truncate(state["query"] + "▏", width - 140, 13),
+            left + 90, search_bottom + 15, COL_TEXT, 13, anchor_y="center",
+        )
+
+        footer_h = 58
+        list_top = search_bottom - 10
+        list_bottom = bottom + footer_h + 8
+        row_h = 24
+        rows = max(1, int((list_top - list_bottom) // row_h))
+        state["rows"] = rows
+        filtered = state["filtered"]
+        max_scroll = max(0, len(filtered) - rows)
+        state["scroll"] = _clamp(state.get("scroll", 0), 0, max_scroll)
+        state["index"] = _clamp(
+            state.get("index", 0), 0, max(0, len(filtered) - 1)
+        )
+        state["row_rects"] = []
+
+        if not filtered:
+            self.text(
+                "Ничего не найдено — измените запрос", left + 26,
+                list_top - 18, COL_DIM, 12,
+            )
+        for row in range(rows):
+            item_index = row + state["scroll"]
+            if item_index >= len(filtered):
+                break
+            item = filtered[item_index]
+            row_top = list_top - row * row_h
+            row_bottom = row_top - row_h
+            current = item_index == state["index"]
+            selected = item["value"] in state["selected"]
+            hover = (
+                left + 12 <= self._mouse[0] <= left + width - 12
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            if current:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT if row % 2 else COL_PANEL
+            arcade.draw_lbwh_rectangle_filled(
+                left + 12, row_bottom + 1, width - 24, row_h - 2, fill
+            )
+            mark_x = left + 26
+            mark_y = row_bottom + row_h / 2
+            arcade.draw_lbwh_rectangle_outline(
+                mark_x - 6, mark_y - 6, 12, 12, COL_ACCENT, 1
+            )
+            if selected:
+                arcade.draw_lbwh_rectangle_filled(
+                    mark_x - 3, mark_y - 3, 6, 6, COL_SELECT
+                )
+            self.text(
+                item["label"], mark_x + 14, mark_y, COL_TEXT, 12,
+                anchor_y="center",
+            )
+            self.text(
+                item["subtitle"], left + width - 24, mark_y, COL_DIM, 10,
+                anchor_x="right", anchor_y="center",
+            )
+            state["row_rects"].append(
+                (left + 12, row_bottom, left + width - 12, row_top, item_index)
+            )
+
+        button_height = 32
+        button_y = bottom + 14
+        apply_w = 134
+        cancel_w = 112
+        apply_x = left + width - 22 - apply_w
+        cancel_x = apply_x - 10 - cancel_w
+        state["button_rects"] = []
+        for button_x, button_w, label, action, primary in (
+            (cancel_x, cancel_w, "Отмена", self._asset_picker_cancel, False),
+            (apply_x, apply_w, "Применить", self._asset_picker_apply, True),
+        ):
+            hover = (
+                button_x <= self._mouse[0] <= button_x + button_w
+                and button_y <= self._mouse[1] <= button_y + button_height
+            )
+            fill = (
+                (4, 180, 214) if hover else (0, 160, 195)
+            ) if primary else (
+                COL_PANEL_HOVER if hover else COL_PANEL_ALT
+            )
+            color = (255, 255, 255) if primary else COL_TEXT
+            arcade.draw_lbwh_rectangle_filled(
+                button_x, button_y, button_w, button_height, fill
+            )
+            self.text(
+                label, button_x + button_w / 2, button_y + button_height / 2,
+                color, 12, anchor_x="center", anchor_y="center",
+            )
+            state["button_rects"].append(
+                (button_x, button_y, button_x + button_w, button_y + button_height, action)
+            )
+        self.text(
+            "Esc — отмена · Enter — применить",
+            left + 22, button_y + button_height / 2, COL_DIM, 11,
+            anchor_y="center",
+        )
+
+    def _draw_gallery(self):
+        self._modal_background()
+        state = self._gallery
+        width = min(GALLERY_W, self.width - 60)
+        height = min(GALLERY_H, self.height - 60)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        top = bottom + height
+
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+        self.text(
+            state["title"], left + 22, top - 24, COL_TEXT, 15, bold=True
+        )
+        self.text(
+            f"Найдено: {len(state['filtered'])} · мини-галерея из access · "
+            "Enter — выбрать · Esc — отмена",
+            left + 22, top - 50, COL_MUTED, 11,
+        )
+
+        search_top = top - 82
+        search_bottom = search_top - 30
+        arcade.draw_lbwh_rectangle_filled(
+            left + 22, search_bottom, width - 44, 30, COL_BG
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left + 22, search_bottom, width - 44, 30, COL_ACCENT, 1
+        )
+        state["search_rect"] = (
+            left + 22, search_bottom, left + width - 22, search_top,
+        )
+        self.text("Поиск:", left + 32, search_bottom + 15, COL_DIM, 11, anchor_y="center")
+        self.text(
+            self._truncate(state["query"] + "▏", width - 140, 13),
+            left + 90, search_bottom + 15, COL_TEXT, 13, anchor_y="center",
+        )
+
+        footer_h = 54
+        grid_top = search_bottom - 12
+        grid_bottom = bottom + footer_h + 6
+        columns = max(
+            1, int((width - 44 + GALLERY_GAP) // (GALLERY_TILE_W + GALLERY_GAP))
+        )
+        columns = min(columns, max(1, len(state["filtered"])))
+        grid_width = (
+            columns * GALLERY_TILE_W + (columns - 1) * GALLERY_GAP
+        )
+        grid_left = left + (width - grid_width) / 2
+        row_height = GALLERY_TILE_H + GALLERY_GAP
+        visible_rows = max(1, int((grid_top - grid_bottom + GALLERY_GAP) // row_height))
+        total_rows = max(
+            1, math.ceil(len(state["filtered"]) / columns)
+        )
+        max_scroll = max(0, total_rows - visible_rows)
+        state["columns"] = columns
+        state["visible_rows"] = visible_rows
+        state["scroll"] = _clamp(state.get("scroll", 0), 0, max_scroll)
+        state["index"] = _clamp(
+            state.get("index", 0), 0, max(0, len(state["filtered"]) - 1)
+        )
+        state["tile_rects"] = []
+
+        if not state["filtered"]:
+            self.text(
+                "Ничего не найдено — измените запрос", left + 26,
+                grid_top - 20, COL_DIM, 12,
+            )
+        for row in range(visible_rows):
+            for column in range(columns):
+                item_index = (state["scroll"] + row) * columns + column
+                if item_index >= len(state["filtered"]):
+                    break
+                item = state["filtered"][item_index]
+                tile_left = grid_left + column * (GALLERY_TILE_W + GALLERY_GAP)
+                tile_top = grid_top - row * row_height
+                tile_bottom = tile_top - GALLERY_TILE_H
+                current = item_index == state["index"]
+                selected = item["value"] == state["value"]
+                hover = (
+                    tile_left <= self._mouse[0] <= tile_left + GALLERY_TILE_W
+                    and tile_bottom <= self._mouse[1] <= tile_top
+                )
+                if current:
+                    fill = COL_ACCENT_SOFT
+                elif hover:
+                    fill = COL_PANEL_HOVER
+                else:
+                    fill = COL_PANEL_ALT if (row + column) % 2 else COL_PANEL
+                arcade.draw_lbwh_rectangle_filled(
+                    tile_left, tile_bottom, GALLERY_TILE_W, GALLERY_TILE_H, fill
+                )
+                outline = COL_SELECT if selected else (
+                    COL_ACCENT if current else COL_BORDER
+                )
+                arcade.draw_lbwh_rectangle_outline(
+                    tile_left, tile_bottom, GALLERY_TILE_W, GALLERY_TILE_H,
+                    outline, 2 if selected else 1,
+                )
+
+                preview_w = GALLERY_TILE_W - 16
+                preview_h = 96
+                preview_bottom = tile_bottom + GALLERY_TILE_H - 8 - preview_h
+                if item.get("value") == "None":
+                    arcade.draw_lbwh_rectangle_filled(
+                        tile_left + 8, preview_bottom, preview_w, preview_h,
+                        COL_BG,
+                    )
+                    self.text(
+                        "∅", tile_left + GALLERY_TILE_W / 2,
+                        preview_bottom + preview_h / 2, COL_DIM, 30,
+                        anchor_x="center", anchor_y="center",
+                    )
+                else:
+                    texture = self._texture(item["value"])
+                    texture_w = max(1, int(getattr(texture, "width", 1)))
+                    texture_h = max(1, int(getattr(texture, "height", 1)))
+                    scale = min(preview_w / texture_w, preview_h / texture_h)
+                    draw_w = max(1.0, texture_w * scale)
+                    draw_h = max(1.0, texture_h * scale)
+                    draw_x = tile_left + (GALLERY_TILE_W - draw_w) / 2
+                    draw_y = preview_bottom + (preview_h - draw_h) / 2
+                    arcade.draw_texture_rect(
+                        texture,
+                        arcade.LBWH(draw_x, draw_y, draw_w, draw_h),
+                        alpha=255,
+                    )
+                self.text(
+                    self._truncate(item["label"], GALLERY_TILE_W - 12, 10),
+                    tile_left + 8, tile_bottom + 28, COL_TEXT, 10,
+                )
+                self.text(
+                    self._truncate(item["subtitle"], GALLERY_TILE_W - 12, 9),
+                    tile_left + 8, tile_bottom + 12, COL_DIM, 9,
+                )
+                state["tile_rects"].append(
+                    (tile_left, tile_bottom, tile_left + GALLERY_TILE_W,
+                     tile_top, item_index)
+                )
+
+        button_height = 32
+        button_y = bottom + 12
+        none_w = 130
+        cancel_w = 112
+        state["button_rects"] = []
+        for button_x, button_w, label, action, primary in (
+            (left + 22, none_w, "Без спрайта", self._gallery_pick_none, False),
+            (
+                left + width - 22 - cancel_w, cancel_w, "Отмена",
+                self._gallery_cancel, False,
+            ),
+        ):
+            hover = (
+                button_x <= self._mouse[0] <= button_x + button_w
+                and button_y <= self._mouse[1] <= button_y + button_height
+            )
+            fill = COL_PANEL_HOVER if hover else COL_PANEL_ALT
+            arcade.draw_lbwh_rectangle_filled(
+                button_x, button_y, button_w, button_height, fill
+            )
+            self.text(
+                label, button_x + button_w / 2, button_y + button_height / 2,
+                COL_TEXT, 12, anchor_x="center", anchor_y="center",
+            )
+            state["button_rects"].append(
+                (button_x, button_y, button_x + button_w, button_y + button_height, action)
+            )
+        self.text(
+            "Стрелки — выбор · Enter — выбрать · Esc — отмена",
+            left + width / 2, button_y + button_height / 2, COL_DIM, 11,
+            anchor_x="center", anchor_y="center",
+        )
+
     # -- действия ---------------------------------------------------------
 
     def action_new(self):
@@ -1381,6 +1726,26 @@ class SceneEditor(arcade.Window):
             self._constructor_cancel()
             return
         if key == arcade.key.ENTER:
+            focus = state.get("focus")
+            if focus == "scripts":
+                current = [
+                    part.strip()
+                    for part in state["values"].get("scripts", "").split(",")
+                    if part.strip()
+                ]
+                self._open_scripts_picker(
+                    current,
+                    lambda values: state["values"].update(
+                        scripts=", ".join(values)
+                    ),
+                )
+                return
+            if focus == "sprite":
+                self._open_sprite_gallery(
+                    state["values"].get("sprite", "None"),
+                    lambda value: state["values"].update(sprite=value),
+                )
+                return
             self._constructor_submit()
             return
         if key == arcade.key.BACKSPACE:
@@ -1420,6 +1785,29 @@ class SceneEditor(arcade.Window):
                 return
         for (left, bottom, right, top), field_name in state["field_rects"]:
             if left <= x <= right and bottom <= y <= top:
+                if field_name in ("scripts", "sprite"):
+                    state["focus"] = field_name
+                    state["replace"] = True
+                    state["error"] = ""
+                if field_name == "scripts":
+                    current = [
+                        part.strip()
+                        for part in state["values"].get("scripts", "").split(",")
+                        if part.strip()
+                    ]
+                    self._open_scripts_picker(
+                        current,
+                        lambda values: state["values"].update(
+                            scripts=", ".join(values)
+                        ),
+                    )
+                    return
+                if field_name == "sprite":
+                    self._open_sprite_gallery(
+                        state["values"].get("sprite", "None"),
+                        lambda value: state["values"].update(sprite=value),
+                    )
+                    return
                 state["focus"] = field_name
                 state["replace"] = True
                 state["error"] = ""
@@ -1649,6 +2037,12 @@ class SceneEditor(arcade.Window):
             return
         if self._prompt is not None:
             return
+        if self._asset_picker is not None:
+            self._asset_picker_press(x, y)
+            return
+        if self._gallery is not None:
+            self._gallery_press(x, y)
+            return
         if self._constructor is not None:
             self._constructor_press(x, y, button)
             return
@@ -1758,6 +2152,24 @@ class SceneEditor(arcade.Window):
                     self.doc.selection = found
 
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        if self._asset_picker is not None:
+            state = self._asset_picker
+            rows = max(1, int(state.get("rows", 10)))
+            maximum = max(0, len(state["filtered"]) - rows)
+            state["scroll"] = _clamp(
+                state.get("scroll", 0) - int(scroll_y), 0, maximum
+            )
+            return
+        if self._gallery is not None:
+            state = self._gallery
+            columns = max(1, int(state.get("columns", 1)))
+            visible = max(1, int(state.get("visible_rows", 1)))
+            total_rows = max(1, math.ceil(len(state["filtered"]) / columns))
+            maximum = max(0, total_rows - visible)
+            state["scroll"] = _clamp(
+                state.get("scroll", 0) - int(scroll_y), 0, maximum
+            )
+            return
         if self._constructor is not None:
             return
         if self._picker is not None:
@@ -1779,6 +2191,332 @@ class SceneEditor(arcade.Window):
         after = self.screen_to_world(x, y)
         self.cam_x += before[0] - after[0]
         self.cam_y += before[1] - after[1]
+
+    # -- выбор ассетов ----------------------------------------------------
+
+    @staticmethod
+    def _asset_label(path):
+        return Path(str(path)).name or str(path)
+
+    def _open_scripts_picker(self, current, on_apply):
+        assets = scan_access_assets()
+        component_paths = set(assets["components"])
+        items = []
+        seen = set()
+        for path in assets["scripts"]:
+            if path in seen:
+                continue
+            seen.add(path)
+            tag = "компонент" if path in component_paths else "скрипт"
+            items.append({
+                "value": path,
+                "label": self._asset_label(path),
+                "subtitle": f"{tag} · {path}",
+            })
+        for path in current:
+            path = str(path)
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            items.append({
+                "value": path,
+                "label": self._asset_label(path),
+                "subtitle": f"текущий · {path}",
+            })
+        self._asset_picker = {
+            "title": "Скрипты",
+            "items": items,
+            "selected": [str(path) for path in current],
+            "query": "",
+            "filtered": [],
+            "index": 0,
+            "scroll": 0,
+            "row_rects": [],
+            "button_rects": [],
+            "on_apply": on_apply,
+        }
+        self._asset_picker_refresh()
+
+    def _open_components_picker(self, index, current):
+        assets = scan_access_assets()
+        items = []
+        seen = set()
+        for path in assets["components"]:
+            name = Path(path).stem
+            if name in seen:
+                continue
+            seen.add(name)
+            items.append({
+                "value": name,
+                "label": name,
+                "subtitle": path,
+            })
+        for name in current:
+            name = str(name)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            items.append({
+                "value": name,
+                "label": name,
+                "subtitle": "текущий компонент",
+            })
+
+        def apply(names):
+            self.doc.set_components(index, names)
+
+        self._asset_picker = {
+            "title": "Компоненты",
+            "items": items,
+            "selected": [str(name) for name in current],
+            "query": "",
+            "filtered": [],
+            "index": 0,
+            "scroll": 0,
+            "row_rects": [],
+            "button_rects": [],
+            "on_apply": apply,
+        }
+        self._asset_picker_refresh()
+
+    def _asset_picker_refresh(self):
+        state = self._asset_picker
+        if state is None:
+            return
+        query = state.get("query", "").strip().casefold()
+        terms = query.split()
+        state["filtered"] = [
+            item for item in state["items"]
+            if all(
+                term in (
+                    f"{item['value']} {item['label']} {item['subtitle']}"
+                ).casefold()
+                for term in terms
+            )
+        ]
+        state["index"] = 0
+        state["scroll"] = 0
+        self._asset_picker_follow()
+
+    def _asset_picker_follow(self):
+        state = self._asset_picker
+        if state is None:
+            return
+        rows = max(1, int(state.get("rows", 10)))
+        index = state.get("index", 0)
+        if index < state.get("scroll", 0):
+            state["scroll"] = index
+        elif index >= state.get("scroll", 0) + rows:
+            state["scroll"] = index - rows + 1
+
+    def _asset_picker_toggle(self, item_index=None):
+        state = self._asset_picker
+        if state is None or not state["filtered"]:
+            return
+        if item_index is None:
+            item_index = state["index"]
+        item_index = _clamp(item_index, 0, len(state["filtered"]) - 1)
+        value = state["filtered"][item_index]["value"]
+        if value in state["selected"]:
+            state["selected"].remove(value)
+        else:
+            state["selected"].append(value)
+        state["index"] = item_index
+
+    def _asset_picker_apply(self):
+        state = self._asset_picker
+        self._asset_picker = None
+        if state is None:
+            return
+        try:
+            state["on_apply"](list(state["selected"]))
+        except Exception as error:
+            self.set_status(f"Не удалось применить: {error}", error=True, seconds=8.0)
+
+    def _asset_picker_cancel(self):
+        self._asset_picker = None
+
+    def _open_sprite_gallery(self, current, on_pick):
+        assets = scan_access_assets()
+        current = str(current or "None")
+        items = [{
+            "value": "None",
+            "label": "Без спрайта",
+            "subtitle": "None",
+        }]
+        seen = {"None"}
+        for path in assets["images"]:
+            seen.add(path)
+            items.append({
+                "value": path,
+                "label": self._asset_label(path),
+                "subtitle": path,
+            })
+        if current not in seen:
+            items.append({
+                "value": current,
+                "label": self._asset_label(current),
+                "subtitle": f"текущий · {current}",
+            })
+        self._gallery = {
+            "title": "Спрайт",
+            "items": items,
+            "value": current,
+            "query": "",
+            "filtered": [],
+            "index": 0,
+            "scroll": 0,
+            "tile_rects": [],
+            "button_rects": [],
+            "on_pick": on_pick,
+        }
+        self._gallery_refresh()
+        for position, item in enumerate(self._gallery["filtered"]):
+            if item["value"] == current:
+                self._gallery["index"] = position
+                break
+
+    def _gallery_refresh(self):
+        state = self._gallery
+        if state is None:
+            return
+        query = state.get("query", "").strip().casefold()
+        terms = query.split()
+        state["filtered"] = [
+            item for item in state["items"]
+            if all(
+                term in (
+                    f"{item['value']} {item['label']} {item['subtitle']}"
+                ).casefold()
+                for term in terms
+            )
+        ]
+        state["index"] = 0
+        state["scroll"] = 0
+
+    def _gallery_follow(self):
+        state = self._gallery
+        if state is None:
+            return
+        columns = max(1, int(state.get("columns", 1)))
+        visible_rows = max(1, int(state.get("visible_rows", 1)))
+        row = state.get("index", 0) // columns
+        if row < state.get("scroll", 0):
+            state["scroll"] = row
+        elif row >= state.get("scroll", 0) + visible_rows:
+            state["scroll"] = row - visible_rows + 1
+
+    def _gallery_pick(self, value):
+        state = self._gallery
+        self._gallery = None
+        if state is None:
+            return
+        try:
+            state["on_pick"](value)
+        except Exception as error:
+            self.set_status(f"Не удалось выбрать: {error}", error=True, seconds=8.0)
+
+    def _gallery_pick_none(self):
+        self._gallery_pick("None")
+
+    def _gallery_cancel(self):
+        self._gallery = None
+
+    def _asset_picker_press(self, x, y):
+        state = self._asset_picker
+        if state is None:
+            return
+        search = state.get("search_rect")
+        if search and search[0] <= x <= search[2] and search[1] <= y <= search[3]:
+            state["search_focus"] = True
+            return
+        for left, bottom, right, top, action in state.get("button_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                action()
+                return
+        for left, bottom, right, top, item_index in state.get("row_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                state["index"] = item_index
+                self._asset_picker_toggle(item_index)
+                return
+
+    def _gallery_press(self, x, y):
+        state = self._gallery
+        if state is None:
+            return
+        search = state.get("search_rect")
+        if search and search[0] <= x <= search[2] and search[1] <= y <= search[3]:
+            return
+        for left, bottom, right, top, action in state.get("button_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                action()
+                return
+        for left, bottom, right, top, item_index in state.get("tile_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                state["index"] = item_index
+                item = state["filtered"][item_index]
+                self._gallery_pick(item["value"])
+                return
+
+    def _asset_picker_key(self, key):
+        state = self._asset_picker
+        if state is None:
+            return
+        if key == arcade.key.ESCAPE:
+            self._asset_picker_cancel()
+            return
+        if key == arcade.key.ENTER:
+            self._asset_picker_apply()
+            return
+        if key == arcade.key.SPACE:
+            self._asset_picker_toggle()
+            return
+        if key == arcade.key.BACKSPACE:
+            state["query"] = state.get("query", "")[:-1]
+            self._asset_picker_refresh()
+            return
+        if key == arcade.key.UP:
+            state["index"] = max(0, state.get("index", 0) - 1)
+            self._asset_picker_follow()
+            return
+        if key == arcade.key.DOWN:
+            state["index"] = min(
+                max(0, len(state["filtered"]) - 1),
+                state.get("index", 0) + 1,
+            )
+            self._asset_picker_follow()
+            return
+
+    def _gallery_key(self, key):
+        state = self._gallery
+        if state is None:
+            return
+        if key == arcade.key.ESCAPE:
+            self._gallery_cancel()
+            return
+        if key == arcade.key.ENTER:
+            if state["filtered"]:
+                self._gallery_pick(state["filtered"][state["index"]]["value"])
+            return
+        if key == arcade.key.BACKSPACE:
+            state["query"] = state.get("query", "")[:-1]
+            self._gallery_refresh()
+            return
+        columns = max(1, int(state.get("columns", 1)))
+        if key in (arcade.key.LEFT, arcade.key.RIGHT):
+            delta = -1 if key == arcade.key.LEFT else 1
+            state["index"] = _clamp(
+                state.get("index", 0) + delta,
+                0, max(0, len(state["filtered"]) - 1),
+            )
+            self._gallery_follow()
+        elif key in (arcade.key.UP, arcade.key.DOWN):
+            delta = -columns if key == arcade.key.UP else columns
+            state["index"] = _clamp(
+                state.get("index", 0) + delta,
+                0, max(0, len(state["filtered"]) - 1),
+            )
+            self._gallery_follow()
 
     def _follow_picker_scroll(self):
         picker = self._picker
@@ -1824,6 +2562,9 @@ class SceneEditor(arcade.Window):
                     self.doc.clear_field(index, row["path"])
                     self.set_status("Override сброшен — значение берётся из префаба", ok=True)
                 return
+            if row.get("on_pick") is not None:
+                row["on_pick"]()
+                return
             if row["apply"] is not None:
                 self._start_edit(index, row)
             return
@@ -1833,6 +2574,16 @@ class SceneEditor(arcade.Window):
             return
         text = "".join(ch for ch in text if ch >= " ")
         if not text:
+            return
+        if self._asset_picker is not None:
+            state = self._asset_picker
+            state["query"] = state.get("query", "") + text.replace(" ", "")
+            self._asset_picker_refresh()
+            return
+        if self._gallery is not None:
+            state = self._gallery
+            state["query"] = state.get("query", "") + text
+            self._gallery_refresh()
             return
         if self._constructor is not None:
             self._constructor_text(text)
@@ -1857,6 +2608,12 @@ class SceneEditor(arcade.Window):
             return
         if self._prompt is not None:
             self._prompt_key(key)
+            return
+        if self._asset_picker is not None:
+            self._asset_picker_key(key)
+            return
+        if self._gallery is not None:
+            self._gallery_key(key)
             return
         if self._constructor is not None:
             self._constructor_key(key, modifiers)
@@ -2040,6 +2797,85 @@ def _run_self_test(window):
             "правка имени в инспекторе",
         )
         document.undo()
+
+    # Выбор скрипта из access: поиск, отметка пробелом и применение.
+    picker_values = []
+    window._open_scripts_picker(
+        [], lambda values: picker_values.extend(values)
+    )
+    check(window._asset_picker is not None, "список скриптов не открылся")
+    if window._asset_picker is not None:
+        window._draw_asset_picker()
+        rows = window._asset_picker["row_rects"]
+        check(bool(rows), "список скриптов не отрисовался")
+        if rows:
+            row_left, row_bottom, row_right, row_top, row_index = rows[0]
+            expected = window._asset_picker["filtered"][row_index]["value"]
+            window.on_mouse_press(
+                (row_left + row_right) / 2,
+                (row_bottom + row_top) / 2,
+                arcade.MOUSE_BUTTON_LEFT,
+                0,
+            )
+            check(
+                expected in window._asset_picker["selected"],
+                "клик по строке не отметил скрипт",
+            )
+        window.on_text("camera")
+        filtered = window._asset_picker["filtered"]
+        check(bool(filtered), "поиск скриптов ничего не нашёл")
+        if filtered:
+            window.on_key_press(arcade.key.SPACE, 0)
+            window.on_key_press(arcade.key.ENTER, 0)
+            check(
+                bool(picker_values),
+                "выбранный скрипт не применился",
+            )
+        else:
+            window._asset_picker_cancel()
+
+    # Галерея спрайтов: поиск картинки и выбор по Enter.
+    gallery_values = []
+    window._open_sprite_gallery(
+        "None", lambda value: gallery_values.append(value)
+    )
+    check(window._gallery is not None, "галерея спрайтов не открылась")
+    if window._gallery is not None:
+        window._draw_gallery()
+        check(
+            bool(window._gallery["tile_rects"]),
+            "плитки галереи не отрисовались",
+        )
+        window.on_text("img")
+        filtered = window._gallery["filtered"]
+        check(bool(filtered), "поиск картинок ничего не нашёл")
+        if filtered:
+            window.on_key_press(arcade.key.ENTER, 0)
+            check(
+                gallery_values and gallery_values[0] != "None",
+                "спрайт из галереи не применился",
+            )
+        else:
+            window._gallery_cancel()
+
+    # Клик по плитке сразу применяет спрайт.
+    clicked = []
+    window._open_sprite_gallery("None", clicked.append)
+    window._draw_gallery()
+    tiles = window._gallery["tile_rects"] if window._gallery else []
+    check(bool(tiles), "плитки галереи не отрисовались для клика")
+    if tiles:
+        tile_left, tile_bottom, tile_right, tile_top, _index = tiles[0]
+        window.on_mouse_press(
+            (tile_left + tile_right) / 2,
+            (tile_bottom + tile_top) / 2,
+            arcade.MOUSE_BUTTON_LEFT,
+            0,
+        )
+        check(
+            clicked == ["None"],
+            "клик по плитке не применил спрайт",
+        )
 
     if document.is_scene:
         # Конструктор: добавить объект напрямую, без префаба.

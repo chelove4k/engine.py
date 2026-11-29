@@ -20,11 +20,19 @@ from pathlib import Path
 from collision import polygon_bounds, transform_polygon
 from config import PROJECT_DIR, resolve_project_path
 from prefabs import PREFAB_FIELD, resolve_prefab
-from scene import OBJECT_TYPE_RULES, validate_object_data
+from scene import (
+    ENGINE_FIELDS,
+    OBJECT_TYPE_RULES,
+    custom_component_names,
+    validate_object_data,
+)
 from triggers import TRIGGER_FILTER_FIELDS, convex_polygon_contains_point
 
 MAX_UNDO = 200
 DEFAULT_HALF_SIZE = 16.0
+IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
+})
 
 # Порядок, в котором типы объектов предлагаются в редакторе.
 OBJECT_TYPES = (
@@ -40,11 +48,11 @@ OBJECT_TYPES = (
 # и при отрисовке формы, и при сборке объекта, поэтому скрытые для типа поля
 # (например, слой у менеджера) не могут помешать созданию.
 OBJECT_FORM_FIELDS = {
-    "static_object": ("name", "class", "x", "y", "layer", "sprite"),
-    "dynamic_object": ("name", "class", "x", "y", "layer", "sprite"),
+    "static_object": ("name", "class", "x", "y", "layer", "sprite", "scripts"),
+    "dynamic_object": ("name", "class", "x", "y", "layer", "sprite", "scripts"),
     "background_object": ("x", "y", "layer", "sprite"),
     "camera": ("name", "class", "x", "y", "layer", "sprite"),
-    "manager": ("name", "class"),
+    "manager": ("name", "class", "scripts"),
     "trigger_object": ("name", "class", "x", "y", "scripts"),
 }
 
@@ -67,6 +75,60 @@ def project_relative(path) -> str:
         return resolved.relative_to(PROJECT_DIR).as_posix()
     except ValueError:
         return str(resolved)
+
+
+def scan_access_assets(root=None) -> dict:
+    """Перечисляет доступные скрипты, компоненты и картинки внутри ``access``.
+
+    Пути возвращаются в том же виде, в каком их ждёт сцена: относительно
+    каталога проекта.  Сканирование рекурсивное, поэтому скрипты можно
+    раскладывать по подкаталогам.  Компонентами считаются только файлы
+    непосредственно из ``access/components`` — движок ищет их там.
+    """
+
+    base = Path(root) if root is not None else PROJECT_DIR / "access"
+    if not base.is_absolute():
+        base = PROJECT_DIR / base
+    base = base.resolve()
+    components_dir = (base / "components").resolve()
+
+    scripts = set()
+    components = set()
+    images = set()
+    if base.is_dir():
+        for path in base.rglob("*"):
+            if not path.is_file():
+                continue
+            suffix = path.suffix.casefold()
+            if suffix == ".py":
+                relative = project_relative(path)
+                scripts.add(relative)
+                if path.resolve().parent == components_dir:
+                    components.add(relative)
+            elif suffix in IMAGE_EXTENSIONS:
+                images.add(project_relative(path))
+
+    def sorted_paths(values):
+        return sorted(values, key=lambda value: (value.casefold(), value))
+
+    return {
+        "scripts": sorted_paths(scripts),
+        "components": sorted_paths(components),
+        "images": sorted_paths(images),
+    }
+
+
+def filter_assets(paths, query) -> list:
+    """Фильтрует пути по всем словам поискового запроса."""
+
+    query = str(query or "").strip().casefold()
+    if not query:
+        return list(paths)
+    terms = query.split()
+    return [
+        path for path in paths
+        if all(term in str(path).casefold() for term in terms)
+    ]
 
 
 def default_visual(
@@ -112,8 +174,7 @@ def make_object(
 
     ``layer`` и ``sprite`` применяются только к типам с ``visual``; для
     менеджера и триггера они игнорируются.  ``scripts`` задаёт скрипты
-    менеджера или триггер-зоны: у триггера они получают события входа и
-    выхода объекта из зоны.
+    объекта: у триггера они получают события входа и выхода объекта из зоны.
     """
 
     if object_type not in OBJECT_TYPES:
@@ -157,6 +218,8 @@ def make_object(
     }
     if object_type == "static_object":
         data["transform"] = {"polygon": copy.deepcopy(_DEFAULT_POLYGON)}
+    if scripts and "scripting" in OBJECT_TYPE_RULES[object_type]["allowed"]:
+        data["scripting"] = {"scripts": scripts}
     return data
 
 
@@ -474,6 +537,54 @@ class EditorDocument:
         self.begin_edit()
         _delete_path(entry, path)
         self._prune(entry, path)
+        self._touch(index=index)
+        return True
+
+    def set_components(self, index: int, names) -> bool:
+        """Заменяет набор пользовательских компонентов объекта.
+
+        Компонент хранится верхнеуровневым ключом ``имя: {свойства}``.
+        Существующие свойства сохранённых компонентов не трогаются; новый
+        компонент добавляется с пустым словарём свойств.  Компонент,
+        унаследованный от префаба, убрать нельзя — для него остаётся
+        значение префаба.
+        """
+
+        if isinstance(names, str):
+            names = names.split(",")
+        wanted = []
+        for name in names:
+            text = str(name).strip()
+            if not text:
+                continue
+            if (
+                not text.isidentifier()
+                or text.startswith("_")
+                or text in ENGINE_FIELDS
+            ):
+                raise ValueError(f"Недопустимое имя компонента: {text!r}")
+            if text not in wanted:
+                wanted.append(text)
+
+        current = [
+            name for name in custom_component_names(self.view(index))
+            if name != PREFAB_FIELD
+        ]
+        added = [name for name in wanted if name not in current]
+        removed = [name for name in current if name not in wanted]
+        if not added and not removed:
+            return False
+
+        self.begin_edit()
+        entry = self.entry(index)
+        for name in removed:
+            if _get_path(entry, (name,)) is None:
+                # Компонент пришёл из префаба: удалять нечего.
+                continue
+            if _delete_path(entry, (name,)):
+                self._prune(entry, (name,))
+        for name in added:
+            _set_path(entry, (name,), {})
         self._touch(index=index)
         return True
 
