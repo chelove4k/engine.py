@@ -23,7 +23,12 @@ import time
 import arcade
 
 from config import PROJECT_DIR, resolve_project_path
-from editor_model import EditorDocument, project_relative
+from editor_model import (
+    OBJECT_TYPES,
+    EditorDocument,
+    make_object,
+    project_relative,
+)
 
 WINDOW_TITLE = "pyengine · редактор сцен"
 WINDOW_WIDTH = 1500
@@ -72,12 +77,34 @@ SHORTCUTS = [
     ("Ctrl + S / Ctrl + Shift + S", "сохранить / сохранить как"),
     ("Ctrl + O", "открыть сцену или префаб"),
     ("Ctrl + N", "новая сцена"),
+    ("Ctrl + Shift + N", "конструктор нового объекта"),
     ("Ctrl + A", "выделить всё"),
     ("L", "подписи выделения"),
     ("Клик по полю инспектора", "правка, Enter — применить"),
     ("Средний клик по полю", "сбросить override префаба"),
     ("F1 / ?", "эта справка"),
 ]
+
+OBJECT_TYPE_LABELS = {
+    "static_object": "Статический",
+    "dynamic_object": "Динамический",
+    "background_object": "Фон",
+    "camera": "Камера",
+    "manager": "Менеджер",
+    "trigger_object": "Триггер",
+}
+
+CONSTRUCTOR_FIELD_LABELS = {
+    "name": "Имя",
+    "class": "Класс",
+    "x": "X",
+    "y": "Y",
+    "layer": "Слой",
+    "sprite": "Спрайт",
+}
+
+CONSTRUCTOR_W = 620
+CONSTRUCTOR_H = 520
 
 
 def _is_no_sprite(path) -> bool:
@@ -152,6 +179,7 @@ class SceneEditor(arcade.Window):
         self._edit = None
         self._prompt = None
         self._picker = None
+        self._constructor = None
         self._help = False
         self._ctrl_down = False
         self._force_save = False
@@ -461,6 +489,8 @@ class SceneEditor(arcade.Window):
             self._draw_help()
         if self._prompt is not None:
             self._draw_prompt()
+        if self._constructor is not None:
+            self._draw_constructor()
 
         if self._screenshot_path is not None:
             image = arcade.get_image()
@@ -596,6 +626,7 @@ class SceneEditor(arcade.Window):
             ("Новая", self.action_new, True),
             ("Открыть", self.action_open, True),
             ("Сохранить", self.action_save, True),
+            ("Создать", self.action_add_object, self.doc.is_scene),
             (
                 "В префаб",
                 self.action_create_prefab,
@@ -1018,6 +1049,146 @@ class SceneEditor(arcade.Window):
             left + 20, bottom + 20, COL_DIM, 11,
         )
 
+    def _draw_constructor(self):
+        self._modal_background()
+        state = self._constructor
+        width = min(CONSTRUCTOR_W, self.width - 60)
+        height = min(CONSTRUCTOR_H, self.height - 80)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        top = bottom + height
+
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+
+        self.text("Новый объект", left + 22, top - 22, COL_TEXT, 16, bold=True)
+        self.text(
+            "Соберите объект и добавьте его в сцену — префаб не нужен.",
+            left + 22, top - 50, COL_MUTED, 11,
+        )
+
+        self.text("Тип", left + 22, top - 78, COL_MUTED, 11, bold=True)
+
+        state["type_rects"] = []
+        x = left + 22
+        y = top - 128
+        type_height = 30
+        for object_type in OBJECT_TYPES:
+            label = OBJECT_TYPE_LABELS.get(object_type, object_type)
+            button_width = max(66, int(len(label) * 7.2) + 20)
+            if x + button_width > left + width - 22:
+                x = left + 22
+                y -= type_height + 8
+            selected = state["type"] == object_type
+            hover = (
+                x <= self._mouse[0] <= x + button_width
+                and y <= self._mouse[1] <= y + type_height
+            )
+            if selected:
+                fill = COL_ACCENT
+                color = (255, 255, 255)
+            elif hover:
+                fill = COL_PANEL_HOVER
+                color = COL_TEXT
+            else:
+                fill = COL_PANEL_ALT
+                color = COL_MUTED
+            arcade.draw_lbwh_rectangle_filled(
+                x, y, button_width, type_height, fill
+            )
+            self.text(
+                label, x + button_width / 2, y + type_height / 2,
+                color, 11, anchor_x="center", anchor_y="center",
+            )
+            state["type_rects"].append(
+                ((x, y, x + button_width, y + type_height), object_type)
+            )
+            x += button_width + 8
+
+        fields = self._constructor_fields()
+        field_y = min(top - 176, y - 18)
+        state["field_rects"] = []
+        for key in fields:
+            row_top = field_y
+            row_bottom = row_top - 32
+            focused = state["focus"] == key
+            hover = (
+                left + 16 <= self._mouse[0] <= left + width - 16
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            if focused:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT
+            arcade.draw_lbwh_rectangle_filled(
+                left + 16, row_bottom + 1, width - 32, 30, fill
+            )
+            self.text(
+                CONSTRUCTOR_FIELD_LABELS.get(key, key),
+                left + 26, row_top - 16, COL_MUTED, 11, anchor_y="center",
+            )
+            value = str(state["values"].get(key, ""))
+            if focused:
+                value += "▏"
+            self.text(
+                self._truncate(value, width - 220, 12),
+                left + width - 26, row_top - 16,
+                COL_TEXT, 12, anchor_x="right", anchor_y="center",
+            )
+            state["field_rects"].append(
+                ((left + 16, row_bottom, left + width - 16, row_top), key)
+            )
+            field_y -= 34
+
+        if state.get("error"):
+            self.text(
+                self._truncate(state["error"], width - 44, 11),
+                left + 22, bottom + 102, COL_ERROR, 11,
+            )
+
+        footer_y = bottom + 54
+        button_height = 34
+        cancel_width = 108
+        create_width = 150
+        create_x = left + width - 22 - create_width
+        cancel_x = create_x - 10 - cancel_width
+        state["button_rects"] = []
+        for button_x, button_w, label, action, primary in (
+            (cancel_x, cancel_width, "Отмена", self._constructor_cancel, False),
+            (create_x, create_width, "Создать", self._constructor_submit, True),
+        ):
+            hover = (
+                button_x <= self._mouse[0] <= button_x + button_w
+                and footer_y <= self._mouse[1] <= footer_y + button_height
+            )
+            if primary:
+                fill = (4, 180, 214) if hover else (0, 160, 195)
+                color = (255, 255, 255)
+            else:
+                fill = COL_PANEL_HOVER if hover else COL_PANEL_ALT
+                color = COL_TEXT
+            arcade.draw_lbwh_rectangle_filled(
+                button_x, footer_y, button_w, button_height, fill
+            )
+            self.text(
+                label, button_x + button_w / 2,
+                footer_y + button_height / 2,
+                color, 12, anchor_x="center", anchor_y="center",
+            )
+            state["button_rects"].append(
+                (
+                    (button_x, footer_y, button_x + button_w, footer_y + button_height),
+                    action,
+                )
+            )
+
+        self.text(
+            "Tab — следующее поле · Enter — создать · Esc — отмена",
+            left + 22, bottom + 24, COL_DIM, 11,
+        )
+
     def _draw_picker(self):
         self._modal_background()
         width = 640
@@ -1093,6 +1264,177 @@ class SceneEditor(arcade.Window):
         else:
             document = EditorDocument.new(target)
         self._open_document(document, "Создан новый файл — не забудьте сохранить")
+
+    def _view_center_world(self):
+        left, bottom, right, top = self.viewport_rect()
+        return self.screen_to_world(
+            (left + right) / 2, (bottom + top) / 2
+        )
+
+    def action_add_object(self):
+        if not self.doc.is_scene:
+            self.set_status(
+                "Объекты добавляются в сцену; префаб — это уже готовый объект",
+                error=True,
+            )
+            return
+        name = self.doc.unique_name("object")
+        center_x, center_y = self._view_center_world()
+        self._edit = None
+        self._constructor = {
+            "type": "static_object",
+            "values": {
+                "name": name,
+                "class": name,
+                "x": _fmt(center_x),
+                "y": _fmt(center_y),
+                "layer": "0",
+                "sprite": "None",
+            },
+            "focus": "name",
+            "replace": True,
+            "error": "",
+            "type_rects": [],
+            "field_rects": [],
+            "button_rects": [],
+        }
+
+    def _constructor_fields(self, state=None):
+        state = state or self._constructor
+        if state is None:
+            return []
+        object_type = state["type"]
+        fields = []
+        if object_type != "background_object":
+            fields.extend(("name", "class"))
+        if object_type != "manager":
+            fields.extend(("x", "y"))
+        if object_type in (
+            "static_object", "dynamic_object", "camera", "background_object"
+        ):
+            fields.extend(("layer", "sprite"))
+        return fields
+
+    def _constructor_cancel(self):
+        self._constructor = None
+
+    @staticmethod
+    def _constructor_number(value, label):
+        try:
+            number = float(str(value).strip().replace(",", "."))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{label}: нужно число") from error
+        if not math.isfinite(number):
+            raise ValueError(f"{label}: нужно конечное число")
+        return number
+
+    def _constructor_submit(self):
+        state = self._constructor
+        if state is None:
+            return
+        try:
+            object_type = state["type"]
+            values = state["values"]
+            name = values.get("name", "").strip()
+            if object_type != "background_object":
+                if not name:
+                    raise ValueError("Имя не может быть пустым")
+                if name in self.doc.existing_names():
+                    raise ValueError(f"Имя уже занято: {name}")
+            class_name = values.get("class", "").strip() or name or "Object"
+            x = self._constructor_number(values.get("x", "0"), "X")
+            y = self._constructor_number(values.get("y", "0"), "Y")
+            layer = self._constructor_number(values.get("layer", "0"), "Слой")
+            sprite = values.get("sprite", "").strip() or "None"
+            data = make_object(
+                object_type,
+                name or "background",
+                class_name,
+                x,
+                y,
+                layer=layer,
+                sprite=sprite,
+            )
+            index = self.doc.add_object(data)
+            self.doc.selection = [index]
+            self._constructor = None
+            self.set_status(
+                f"Добавлен {self.doc.label(index)} "
+                f"({OBJECT_TYPE_LABELS.get(object_type, object_type)})",
+                ok=True,
+            )
+        except (TypeError, ValueError) as error:
+            state["error"] = str(error)
+
+    def _constructor_text(self, text):
+        state = self._constructor
+        if state is None:
+            return
+        key = state.get("focus")
+        if key is None:
+            return
+        if state["replace"]:
+            state["values"][key] = text
+            state["replace"] = False
+        else:
+            state["values"][key] = state["values"].get(key, "") + text
+        state["error"] = ""
+
+    def _constructor_key(self, key, modifiers):
+        state = self._constructor
+        if state is None:
+            return
+        if key == arcade.key.ESCAPE:
+            self._constructor_cancel()
+            return
+        if key == arcade.key.ENTER:
+            self._constructor_submit()
+            return
+        if key == arcade.key.BACKSPACE:
+            state["replace"] = False
+            focus = state.get("focus")
+            if focus is not None:
+                state["values"][focus] = state["values"].get(focus, "")[:-1]
+                state["error"] = ""
+            return
+        if key in (arcade.key.TAB, arcade.key.UP, arcade.key.DOWN):
+            fields = self._constructor_fields()
+            if not fields:
+                return
+            focus = state.get("focus")
+            position = fields.index(focus) if focus in fields else 0
+            backward = key == arcade.key.UP or (
+                key == arcade.key.TAB
+                and modifiers & arcade.key.MOD_SHIFT
+            )
+            position += -1 if backward else 1
+            state["focus"] = fields[position % len(fields)]
+            state["replace"] = True
+            state["error"] = ""
+
+    def _constructor_press(self, x, y, button):
+        state = self._constructor
+        if state is None or button != arcade.MOUSE_BUTTON_LEFT:
+            return
+        for (left, bottom, right, top), object_type in state["type_rects"]:
+            if left <= x <= right and bottom <= y <= top:
+                if state["type"] != object_type:
+                    state["type"] = object_type
+                    fields = self._constructor_fields()
+                    state["focus"] = fields[0] if fields else None
+                    state["replace"] = True
+                    state["error"] = ""
+                return
+        for (left, bottom, right, top), field_name in state["field_rects"]:
+            if left <= x <= right and bottom <= y <= top:
+                state["focus"] = field_name
+                state["replace"] = True
+                state["error"] = ""
+                return
+        for (left, bottom, right, top), action in state["button_rects"]:
+            if left <= x <= right and bottom <= y <= top:
+                action()
+                return
 
     def action_open(self):
         items = []
@@ -1310,6 +1652,9 @@ class SceneEditor(arcade.Window):
             return
         if self._prompt is not None:
             return
+        if self._constructor is not None:
+            self._constructor_press(x, y, button)
+            return
         if self._picker is not None:
             self._picker_press(x, y)
             return
@@ -1416,6 +1761,8 @@ class SceneEditor(arcade.Window):
                     self.doc.selection = found
 
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        if self._constructor is not None:
+            return
         if self._picker is not None:
             self._picker["index"] = _clamp(
                 self._picker["index"] - int(scroll_y),
@@ -1490,6 +1837,9 @@ class SceneEditor(arcade.Window):
         text = "".join(ch for ch in text if ch >= " ")
         if not text:
             return
+        if self._constructor is not None:
+            self._constructor_text(text)
+            return
         if self._prompt is not None:
             self._prompt["buffer"] += text
             return
@@ -1511,6 +1861,9 @@ class SceneEditor(arcade.Window):
         if self._prompt is not None:
             self._prompt_key(key)
             return
+        if self._constructor is not None:
+            self._constructor_key(key, modifiers)
+            return
         if self._picker is not None:
             self._picker_key(key)
             return
@@ -1530,7 +1883,10 @@ class SceneEditor(arcade.Window):
             elif key == arcade.key.O:
                 self.action_open()
             elif key == arcade.key.N:
-                self.action_new()
+                if shift:
+                    self.action_add_object()
+                else:
+                    self.action_new()
             elif key == arcade.key.Z:
                 if shift:
                     self.action_redo()
@@ -1687,6 +2043,46 @@ def _run_self_test(window):
             "правка имени в инспекторе",
         )
         document.undo()
+
+    if document.is_scene:
+        # Конструктор: добавить объект напрямую, без префаба.
+        before = document.object_count()
+        window.action_add_object()
+        state = window._constructor
+        check(state is not None, "конструктор не открылся")
+        if state is not None:
+            zone_name = document.unique_name("self_test_zone")
+            state["type"] = "trigger_object"
+            state["values"].update({
+                "name": zone_name,
+                "class": "SelfTestZone",
+                "x": "12",
+                "y": "34",
+            })
+            window._constructor_submit()
+            check(
+                document.object_count() == before + 1,
+                "конструктор не добавил объект",
+            )
+            if document.object_count() == before + 1:
+                added = document.object_count() - 1
+                check(
+                    document.object_type(added) == "trigger_object",
+                    "конструктор добавил не тот тип",
+                )
+                check(
+                    document.position(added) == (12.0, 34.0),
+                    "конструктор: позиция не применилась",
+                )
+                check(
+                    document.identity(added).get("name") == zone_name,
+                    "конструктор: имя не применилось",
+                )
+                document.undo()
+                check(
+                    document.object_count() == before,
+                    "конструктор: отмена не убрала объект",
+                )
 
     return problems
 

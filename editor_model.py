@@ -56,9 +56,11 @@ def project_relative(path) -> str:
         return str(resolved)
 
 
-def default_visual(x=0.0, y=0.0, layer=0.0) -> dict:
+def default_visual(
+    x=0.0, y=0.0, layer=0.0, sprite="None"
+) -> dict:
     return {
-        "sprite": "None",
+        "sprite": sprite,
         "position": [float(x), float(y)],
         "scale": 1,
         "rotation": 0,
@@ -73,8 +75,15 @@ def make_object(
     class_name: str | None = None,
     x: float = 0.0,
     y: float = 0.0,
+    *,
+    layer: float = 0.0,
+    sprite: str = "None",
 ) -> dict:
-    """Собирает валидный объект выбранного типа для добавления в сцену."""
+    """Собирает валидный объект выбранного типа для добавления в сцену.
+
+    ``layer`` и ``sprite`` применяются только к типам с ``visual``; для
+    менеджера и триггера они игнорируются.
+    """
 
     if object_type not in OBJECT_TYPES:
         raise ValueError(f"Неизвестный тип объекта: {object_type!r}")
@@ -103,12 +112,15 @@ def make_object(
         }
 
     if object_type == "background_object":
-        return {"object_type": object_type, "visual": default_visual(x, y)}
+        return {
+            "object_type": object_type,
+            "visual": default_visual(x, y, layer, sprite),
+        }
 
     data = {
         "object_type": object_type,
         "id": identity,
-        "visual": default_visual(x, y),
+        "visual": default_visual(x, y, layer, sprite),
     }
     if object_type == "static_object":
         data["transform"] = {"polygon": copy.deepcopy(_DEFAULT_POLYGON)}

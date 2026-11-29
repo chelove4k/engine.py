@@ -9,7 +9,10 @@
     "visual": {
       "sprite": "None",
       "layer": 1,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "scale": 1,
       "rotation": 0,
       "alpha": 1
@@ -25,16 +28,38 @@
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [-80, 0],
+      "position": [
+        -80,
+        0
+      ],
       "scale": 0.2,
       "rotation": 0,
       "alpha": 1
     },
     "transform": {
-      "polygon": [[-45, -45], [45, -45], [45, 45], [-45, 45]]
+      "polygon": [
+        [
+          -45,
+          -45
+        ],
+        [
+          45,
+          -45
+        ],
+        [
+          45,
+          45
+        ],
+        [
+          -45,
+          45
+        ]
+      ]
     },
     "scripting": {
-      "scripts": ["access/scripts/net_player.py"],
+      "scripts": [
+        "access/scripts/net_player.py"
+      ],
       "network": {
         "authority": "server",
         "replication": "all",
@@ -53,16 +78,38 @@
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [80, 0],
+      "position": [
+        80,
+        0
+      ],
       "scale": 0.2,
       "rotation": 0,
       "alpha": 1
     },
     "transform": {
-      "polygon": [[-45, -45], [45, -45], [45, 45], [-45, 45]]
+      "polygon": [
+        [
+          -45,
+          -45
+        ],
+        [
+          45,
+          -45
+        ],
+        [
+          45,
+          45
+        ],
+        [
+          -45,
+          45
+        ]
+      ]
     },
     "scripting": {
-      "scripts": ["access/scripts/net_player.py"],
+      "scripts": [
+        "access/scripts/net_player.py"
+      ],
       "network": {
         "authority": "server",
         "replication": "all",
@@ -81,13 +128,33 @@
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 3,
-      "position": [0, 160],
+      "position": [
+        -31.05945634437836,
+        236.5359955380206
+      ],
       "scale": 0.4,
       "rotation": 0,
       "alpha": 0.6
     },
     "transform": {
-      "polygon": [[-90, -20], [90, -20], [90, 20], [-90, 20]]
+      "polygon": [
+        [
+          -90,
+          -20
+        ],
+        [
+          90,
+          -20
+        ],
+        [
+          90,
+          20
+        ],
+        [
+          -90,
+          20
+        ]
+      ]
     },
     "scripting": {
       "scripts": [],

@@ -198,6 +198,29 @@ class EditorDocumentTests(EditorTestCase):
         for object_type in OBJECT_TYPES:
             validate_object_data(make_object(object_type, "probe", "Probe", 1, 2))
 
+    def test_make_object_applies_layer_and_sprite(self):
+        for object_type in (
+            "static_object",
+            "dynamic_object",
+            "background_object",
+            "camera",
+        ):
+            data = make_object(
+                object_type,
+                "probe",
+                "Probe",
+                3,
+                4,
+                layer=7,
+                sprite="access/resources/img.png",
+            )
+            validate_object_data(data)
+            self.assertEqual(data["visual"]["layer"], 7.0)
+            self.assertEqual(
+                data["visual"]["sprite"], "access/resources/img.png"
+            )
+            self.assertEqual(data["visual"]["position"], [3.0, 4.0])
+
     def test_hit_test_prefers_upper_layer(self):
         def wall(name, layer):
             return {
