@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
 
 from collision import polygon_bounds, transform_polygon
 from config import PROJECT_DIR, resolve_project_path
 from prefabs import PREFAB_FIELD, resolve_prefab
-from scene import validate_object_data
+from scene import OBJECT_TYPE_RULES, validate_object_data
 from triggers import convex_polygon_contains_point
 
 MAX_UNDO = 200
@@ -34,6 +35,18 @@ OBJECT_TYPES = (
     "manager",
     "trigger_object",
 )
+
+# Поля формы конструктора для каждого типа.  Один и тот же набор используется
+# и при отрисовке формы, и при сборке объекта, поэтому скрытые для типа поля
+# (например, слой у менеджера) не могут помешать созданию.
+OBJECT_FORM_FIELDS = {
+    "static_object": ("name", "class", "x", "y", "layer", "sprite"),
+    "dynamic_object": ("name", "class", "x", "y", "layer", "sprite"),
+    "background_object": ("x", "y", "layer", "sprite"),
+    "camera": ("name", "class", "x", "y", "layer", "sprite"),
+    "manager": ("name", "class"),
+    "trigger_object": ("name", "class", "x", "y"),
+}
 
 _DEFAULT_POLYGON = [
     [-DEFAULT_HALF_SIZE, -DEFAULT_HALF_SIZE],
@@ -125,6 +138,53 @@ def make_object(
     if object_type == "static_object":
         data["transform"] = {"polygon": copy.deepcopy(_DEFAULT_POLYGON)}
     return data
+
+
+def _form_number(value, label: str) -> float:
+    try:
+        number = float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{label}: нужно число") from error
+    if not math.isfinite(number):
+        raise ValueError(f"{label}: нужно конечное число")
+    return number
+
+
+def make_object_from_form(object_type: str, values: dict) -> dict:
+    """Собирает объект из значений формы конструктора.
+
+    Читаются только поля, относящиеся к выбранному типу.  Значения, которые
+    остались от другого типа и скрыты в форме, игнорируются — иначе мусор в
+    невидимом поле блокировал бы создание объекта.
+    """
+
+    if object_type not in OBJECT_FORM_FIELDS:
+        raise ValueError(f"Неизвестный тип объекта: {object_type!r}")
+    fields = OBJECT_FORM_FIELDS[object_type]
+
+    name = str(values.get("name", "")).strip() if "name" in fields else ""
+    class_name = (
+        str(values.get("class", "")).strip() if "class" in fields else ""
+    ) or name or "Object"
+    x = _form_number(values.get("x", "0"), "X") if "x" in fields else 0.0
+    y = _form_number(values.get("y", "0"), "Y") if "y" in fields else 0.0
+    layer = (
+        _form_number(values.get("layer", "0"), "Слой")
+        if "layer" in fields else 0.0
+    )
+    sprite = "None"
+    if "sprite" in fields:
+        sprite = str(values.get("sprite", "")).strip() or "None"
+
+    return make_object(
+        object_type,
+        name or "background",
+        class_name,
+        x,
+        y,
+        layer=layer,
+        sprite=sprite,
+    )
 
 
 def _normalize_path(path) -> tuple:
@@ -668,11 +728,33 @@ class EditorDocument:
 
     # -- проверка и сохранение -------------------------------------------
 
+    def _validation_data(self, index: int) -> dict:
+        """Раскрытое описание для проверки.
+
+        У корневого объекта префаба может не быть ``id``: это шаблон, а имя и
+        класс задаёт экземпляр в сцене.  Для проверки подставляем служебный
+        identity, чтобы обязательные компоненты остальных типов проверялись
+        как обычно.
+        """
+
+        data = resolve_prefab(copy.deepcopy(self.entry(index)))
+        if not self.is_prefab:
+            return data
+        rules = OBJECT_TYPE_RULES.get(data.get("object_type"))
+        if rules is not None and "id" in rules["required"] and "id" not in data:
+            data = copy.deepcopy(data)
+            data["id"] = {
+                "name": "prefab",
+                "class": "Prefab",
+                "type": data["object_type"],
+            }
+        return data
+
     def validate(self) -> list[str]:
         errors = []
         for index in range(self.object_count()):
             try:
-                data = resolve_prefab(copy.deepcopy(self.entry(index)))
+                data = self._validation_data(index)
             except (TypeError, ValueError, OSError) as error:
                 errors.append(f"#{index + 1}: {error}")
                 continue

@@ -5,9 +5,11 @@ import unittest
 from pathlib import Path
 
 from editor_model import (
+    OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     EditorDocument,
     make_object,
+    make_object_from_form,
     project_relative,
 )
 from prefabs import resolve_prefab
@@ -198,6 +200,24 @@ class EditorDocumentTests(EditorTestCase):
         for object_type in OBJECT_TYPES:
             validate_object_data(make_object(object_type, "probe", "Probe", 1, 2))
 
+    def test_make_object_component_set_per_type(self):
+        expected = {
+            "static_object": {"id", "visual", "transform"},
+            "dynamic_object": {"id", "visual"},
+            "background_object": {"visual"},
+            "camera": {"id", "visual"},
+            "manager": {"id", "scripting"},
+            "trigger_object": {"id", "trigger"},
+        }
+
+        for object_type in OBJECT_TYPES:
+            data = make_object(object_type, "probe", "Probe", 1, 2)
+            self.assertEqual(
+                set(data) - {"object_type"},
+                expected[object_type],
+                object_type,
+            )
+
     def test_make_object_applies_layer_and_sprite(self):
         for object_type in (
             "static_object",
@@ -220,6 +240,97 @@ class EditorDocumentTests(EditorTestCase):
                 data["visual"]["sprite"], "access/resources/img.png"
             )
             self.assertEqual(data["visual"]["position"], [3.0, 4.0])
+
+    def test_object_form_fields_cover_every_type(self):
+        self.assertEqual(set(OBJECT_FORM_FIELDS), set(OBJECT_TYPES))
+
+        common = ("name", "class", "x", "y", "layer", "sprite")
+        for object_type in ("static_object", "dynamic_object", "camera"):
+            self.assertEqual(OBJECT_FORM_FIELDS[object_type], common)
+        self.assertEqual(
+            OBJECT_FORM_FIELDS["background_object"],
+            ("x", "y", "layer", "sprite"),
+        )
+        self.assertEqual(
+            OBJECT_FORM_FIELDS["manager"],
+            ("name", "class"),
+        )
+        self.assertEqual(
+            OBJECT_FORM_FIELDS["trigger_object"],
+            ("name", "class", "x", "y"),
+        )
+
+    def test_make_object_from_form_ignores_hidden_fields(self):
+        # У менеджера видны только имя и класс.
+        manager = make_object_from_form("manager", {
+            "name": "probe",
+            "class": "Probe",
+            "x": "not-a-number",
+            "y": "not-a-number",
+            "layer": "not-a-number",
+            "sprite": "sprites/probe.png",
+        })
+        validate_object_data(manager)
+        self.assertEqual(set(manager), {"object_type", "id", "scripting"})
+
+        # У фона нет identity: имя и класс не читаются.
+        background = make_object_from_form("background_object", {
+            "name": "stale name",
+            "class": "Stale",
+            "x": "1",
+            "y": "2",
+            "layer": "3",
+            "sprite": "",
+        })
+        validate_object_data(background)
+        self.assertEqual(set(background), {"object_type", "visual"})
+        self.assertEqual(background["visual"]["position"], [1.0, 2.0])
+        self.assertEqual(background["visual"]["layer"], 3.0)
+        self.assertEqual(background["visual"]["sprite"], "None")
+
+        # У триггера видны X/Y, но слой и спрайт скрыты.
+        trigger = make_object_from_form("trigger_object", {
+            "name": "zone",
+            "class": "Zone",
+            "x": "12",
+            "y": "34",
+            "layer": "not-a-number",
+            "sprite": "sprites/zone.png",
+        })
+        validate_object_data(trigger)
+        self.assertEqual(set(trigger), {"object_type", "id", "trigger"})
+        self.assertEqual(trigger["trigger"]["position"], [12.0, 34.0])
+
+    def test_make_object_from_form_applies_visible_fields(self):
+        data = make_object_from_form("static_object", {
+            "name": "wall",
+            "class": "Wall",
+            "x": "1,5",
+            "y": "2",
+            "layer": "3",
+            "sprite": "access/resources/img.png",
+        })
+
+        validate_object_data(data)
+        self.assertEqual(data["id"], {
+            "name": "wall", "class": "Wall", "type": "static_object",
+        })
+        self.assertEqual(data["visual"]["position"], [1.5, 2.0])
+        self.assertEqual(data["visual"]["layer"], 3.0)
+        self.assertEqual(
+            data["visual"]["sprite"], "access/resources/img.png"
+        )
+
+    def test_prefab_template_without_id_validates(self):
+        for object_type in ("static_object", "camera", "manager"):
+            data = make_object(object_type, "template", "Template")
+            data.pop("id")
+            path = self.write_json(f"{object_type}.json", data)
+            document = EditorDocument.load(path)
+
+            self.assertTrue(document.is_prefab)
+            self.assertEqual(document.validate(), [])
+            document.save()
 
     def test_hit_test_prefers_upper_layer(self):
         def wall(name, layer):

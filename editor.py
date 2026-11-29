@@ -24,9 +24,10 @@ import arcade
 
 from config import PROJECT_DIR, resolve_project_path
 from editor_model import (
+    OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     EditorDocument,
-    make_object,
+    make_object_from_form,
     project_relative,
 )
 
@@ -1303,30 +1304,10 @@ class SceneEditor(arcade.Window):
         state = state or self._constructor
         if state is None:
             return []
-        object_type = state["type"]
-        fields = []
-        if object_type != "background_object":
-            fields.extend(("name", "class"))
-        if object_type != "manager":
-            fields.extend(("x", "y"))
-        if object_type in (
-            "static_object", "dynamic_object", "camera", "background_object"
-        ):
-            fields.extend(("layer", "sprite"))
-        return fields
+        return list(OBJECT_FORM_FIELDS.get(state["type"], ()))
 
     def _constructor_cancel(self):
         self._constructor = None
-
-    @staticmethod
-    def _constructor_number(value, label):
-        try:
-            number = float(str(value).strip().replace(",", "."))
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"{label}: нужно число") from error
-        if not math.isfinite(number):
-            raise ValueError(f"{label}: нужно конечное число")
-        return number
 
     def _constructor_submit(self):
         state = self._constructor
@@ -1335,26 +1316,13 @@ class SceneEditor(arcade.Window):
         try:
             object_type = state["type"]
             values = state["values"]
-            name = values.get("name", "").strip()
-            if object_type != "background_object":
+            if "name" in OBJECT_FORM_FIELDS[object_type]:
+                name = values.get("name", "").strip()
                 if not name:
                     raise ValueError("Имя не может быть пустым")
                 if name in self.doc.existing_names():
                     raise ValueError(f"Имя уже занято: {name}")
-            class_name = values.get("class", "").strip() or name or "Object"
-            x = self._constructor_number(values.get("x", "0"), "X")
-            y = self._constructor_number(values.get("y", "0"), "Y")
-            layer = self._constructor_number(values.get("layer", "0"), "Слой")
-            sprite = values.get("sprite", "").strip() or "None"
-            data = make_object(
-                object_type,
-                name or "background",
-                class_name,
-                x,
-                y,
-                layer=layer,
-                sprite=sprite,
-            )
+            data = make_object_from_form(object_type, values)
             index = self.doc.add_object(data)
             self.doc.selection = [index]
             self._constructor = None
