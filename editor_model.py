@@ -1,0 +1,691 @@
+"""Модель данных редактора сцен и префабов.
+
+Модуль не импортирует Arcade: загрузка, правки, отмена и сохранение живут
+отдельно от окна.  Благодаря этому редактор можно проверять обычными
+юнит-тестами, а логику правок — переиспользовать в скриптах.
+
+Сцена — JSON-массив объектов.  Префаб — JSON-объект.  Оба формата
+редактируются одинаково: запись ``{"prefab": "..."}`` раскрывается для
+показа, а правки пишутся в неё как overrides, поэтому ссылка на префаб не
+теряется.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+from collision import polygon_bounds, transform_polygon
+from config import PROJECT_DIR, resolve_project_path
+from prefabs import PREFAB_FIELD, resolve_prefab
+from scene import validate_object_data
+from triggers import convex_polygon_contains_point
+
+MAX_UNDO = 200
+DEFAULT_HALF_SIZE = 16.0
+
+# Порядок, в котором типы объектов предлагаются в редакторе.
+OBJECT_TYPES = (
+    "static_object",
+    "dynamic_object",
+    "background_object",
+    "camera",
+    "manager",
+    "trigger_object",
+)
+
+_DEFAULT_POLYGON = [
+    [-DEFAULT_HALF_SIZE, -DEFAULT_HALF_SIZE],
+    [DEFAULT_HALF_SIZE, -DEFAULT_HALF_SIZE],
+    [DEFAULT_HALF_SIZE, DEFAULT_HALF_SIZE],
+    [-DEFAULT_HALF_SIZE, DEFAULT_HALF_SIZE],
+]
+
+
+def project_relative(path) -> str:
+    """Путь в виде, пригодном для JSON сцены: относительно каталога проекта."""
+
+    resolved = Path(path).expanduser()
+    if not resolved.is_absolute():
+        resolved = PROJECT_DIR / resolved
+    resolved = resolved.resolve()
+    try:
+        return resolved.relative_to(PROJECT_DIR).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def default_visual(x=0.0, y=0.0, layer=0.0) -> dict:
+    return {
+        "sprite": "None",
+        "position": [float(x), float(y)],
+        "scale": 1,
+        "rotation": 0,
+        "alpha": 1,
+        "layer": float(layer),
+    }
+
+
+def make_object(
+    object_type: str,
+    name: str,
+    class_name: str | None = None,
+    x: float = 0.0,
+    y: float = 0.0,
+) -> dict:
+    """Собирает валидный объект выбранного типа для добавления в сцену."""
+
+    if object_type not in OBJECT_TYPES:
+        raise ValueError(f"Неизвестный тип объекта: {object_type!r}")
+
+    class_name = class_name or name
+    identity = {"name": name, "class": class_name, "type": object_type}
+
+    if object_type == "trigger_object":
+        return {
+            "object_type": object_type,
+            "id": identity,
+            "trigger": {
+                "polygon": [[-32.0, -32.0], [32.0, -32.0], [32.0, 32.0], [-32.0, 32.0]],
+                "position": [float(x), float(y)],
+                "rotation": 0,
+                "scale": 1,
+                "activates": {},
+            },
+        }
+
+    if object_type == "manager":
+        return {
+            "object_type": object_type,
+            "id": identity,
+            "scripting": {"scripts": []},
+        }
+
+    if object_type == "background_object":
+        return {"object_type": object_type, "visual": default_visual(x, y)}
+
+    data = {
+        "object_type": object_type,
+        "id": identity,
+        "visual": default_visual(x, y),
+    }
+    if object_type == "static_object":
+        data["transform"] = {"polygon": copy.deepcopy(_DEFAULT_POLYGON)}
+    return data
+
+
+def _normalize_path(path) -> tuple:
+    if isinstance(path, str):
+        return tuple(part for part in path.split(".") if part)
+    return tuple(path)
+
+
+def _get_path(data, path):
+    node = data
+    for key in path:
+        if isinstance(node, dict):
+            if key not in node:
+                return None
+            node = node[key]
+        elif isinstance(node, (list, tuple)):
+            try:
+                node = node[int(key)]
+            except (IndexError, TypeError, ValueError):
+                return None
+        else:
+            return None
+    return node
+
+
+def _set_path(data, path, value) -> None:
+    node = data
+    for key in path[:-1]:
+        if isinstance(key, int):
+            node = node[key]
+            continue
+        child = node.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            node[key] = child
+        node = child
+    node[path[-1]] = value
+
+
+def _delete_path(data, path) -> bool:
+    if not path:
+        return False
+    node = data
+    for key in path[:-1]:
+        if not isinstance(node, dict) or key not in node:
+            return False
+        node = node[key]
+    if not isinstance(node, dict) or path[-1] not in node:
+        return False
+    del node[path[-1]]
+    return True
+
+
+class EditorDocument:
+    """Один открытый файл: сцена (список) или префаб (объект)."""
+
+    def __init__(self, path=None, data=None, kind=None):
+        if data is None:
+            data = [] if kind != "prefab" else {"object_type": "dynamic_object"}
+        if kind is None:
+            kind = "scene" if isinstance(data, list) else "prefab"
+        if kind == "scene" and not isinstance(data, list):
+            raise TypeError("Сцена должна быть JSON-массивом объектов")
+        if kind == "prefab" and not isinstance(data, dict):
+            raise TypeError("Префаб должен быть JSON-объектом")
+
+        self.kind = kind
+        self.path = Path(path).resolve() if path else None
+        self.data = data
+        self._saved = copy.deepcopy(data)
+        self.undo_stack: list = []
+        self.redo_stack: list = []
+        self.selection: list[int] = []
+        self.revision = 1
+        # Структурные правки (добавление, удаление, отмена) требуют полной
+        # пересборки представления.  Изменение поля трогает только свой объект.
+        self.structural_revision = 1
+        self.dirty = False
+        self._view_cache: dict[int, dict] = {}
+
+    # -- загрузка ---------------------------------------------------------
+
+    @classmethod
+    def load(cls, path) -> "EditorDocument":
+        resolved = resolve_project_path(path)
+        if not resolved.is_file():
+            raise ValueError(f"Файл не найден: {resolved}")
+        try:
+            raw = json.loads(resolved.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Некорректный JSON в {resolved}: {error}") from error
+        return cls(resolved, raw)
+
+    @classmethod
+    def new(cls, path=None) -> "EditorDocument":
+        return cls(path, [])
+
+    @classmethod
+    def new_prefab(cls, path=None) -> "EditorDocument":
+        return cls(path, make_object("dynamic_object", "object_1"), kind="prefab")
+
+    # -- состояние --------------------------------------------------------
+
+    @property
+    def is_scene(self) -> bool:
+        return self.kind == "scene"
+
+    @property
+    def is_prefab(self) -> bool:
+        return self.kind == "prefab"
+
+    @property
+    def title(self) -> str:
+        name = self.path.name if self.path is not None else "без имени"
+        return f"{name}{' *' if self.dirty else ''}"
+
+    def object_count(self) -> int:
+        return len(self.data) if self.is_scene else 1
+
+    def entries(self) -> list[dict]:
+        return self.data if self.is_scene else [self.data]
+
+    def entry(self, index: int) -> dict:
+        if self.is_scene:
+            return self.data[index]
+        if index != 0:
+            raise IndexError(f"В префабе один объект, индекс {index} недопустим")
+        return self.data
+
+    def view(self, index: int) -> dict:
+        """Раскрытое описание объекта: префаб плюс overrides экземпляра."""
+
+        cached = self._view_cache.get(index)
+        if cached is None:
+            cached = resolve_prefab(self.entry(index))
+            self._view_cache[index] = cached
+        return copy.deepcopy(cached)
+
+    # -- история правок ---------------------------------------------------
+
+    def begin_edit(self) -> None:
+        """Фиксирует точку отмены. Вызывается перед одной операцией."""
+
+        self.undo_stack.append(copy.deepcopy(self.data))
+        if len(self.undo_stack) > MAX_UNDO:
+            del self.undo_stack[0]
+        self.redo_stack.clear()
+
+    def _touch(self, *, structural=False, index=None) -> None:
+        self.dirty = True
+        self.revision += 1
+        if structural:
+            self.structural_revision += 1
+        if index is None:
+            self._view_cache.clear()
+        else:
+            self._view_cache.pop(index, None)
+
+    def _restore(self, data) -> None:
+        self.data = data
+        self.dirty = self.data != self._saved
+        self.revision += 1
+        self.structural_revision += 1
+        self._view_cache.clear()
+        limit = self.object_count()
+        self.selection = [index for index in self.selection if index < limit]
+
+    def undo(self) -> bool:
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(copy.deepcopy(self.data))
+        self._restore(self.undo_stack.pop())
+        return True
+
+    def redo(self) -> bool:
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(copy.deepcopy(self.data))
+        self._restore(self.redo_stack.pop())
+        return True
+
+    # -- правка полей -----------------------------------------------------
+
+    def set_field(self, index: int, path, value, *, snapshot=True) -> bool:
+        path = _normalize_path(path)
+        if not path:
+            return False
+        if snapshot:
+            self.begin_edit()
+        _set_path(self.entry(index), path, copy.deepcopy(value))
+        self._touch(index=index)
+        return True
+
+    def clear_field(self, index: int, path, *, snapshot=True) -> bool:
+        """Убирает override экземпляра префаба, возвращая значение префаба."""
+
+        entry = self.entry(index)
+        if PREFAB_FIELD not in entry:
+            return False
+        path = _normalize_path(path)
+        if path and path[0] == PREFAB_FIELD:
+            return False
+        if snapshot:
+            self.begin_edit()
+        if not _delete_path(entry, path):
+            return False
+        self._prune(entry, path)
+        self._touch(index=index)
+        return True
+
+    def _prune(self, entry: dict, path: tuple) -> None:
+        for length in range(len(path) - 1, 0, -1):
+            parent_path = path[:length]
+            parent = _get_path(entry, parent_path)
+            if isinstance(parent, dict) and not parent:
+                _delete_path(entry, parent_path)
+            else:
+                break
+
+    def has_override(self, index: int, path) -> bool:
+        entry = self.entry(index)
+        if PREFAB_FIELD not in entry:
+            return False
+        return _get_path(entry, _normalize_path(path)) is not None
+
+    # -- позиция и геометрия ---------------------------------------------
+
+    def position(self, index: int):
+        view = self.view(index)
+        visual = view.get("visual")
+        if isinstance(visual, dict):
+            position = visual.get("position")
+            if isinstance(position, (list, tuple)) and len(position) == 2:
+                try:
+                    return (float(position[0]), float(position[1]))
+                except (TypeError, ValueError):
+                    pass
+        trigger = view.get("trigger")
+        if isinstance(trigger, dict):
+            position = trigger.get("position", [0, 0])
+            if isinstance(position, (list, tuple)) and len(position) == 2:
+                try:
+                    return (float(position[0]), float(position[1]))
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def set_position(self, index: int, x, y, *, snapshot=True) -> bool:
+        view = self.view(index)
+        target = None
+        if isinstance(view.get("visual"), dict):
+            target = ("visual", "position")
+        elif isinstance(view.get("trigger"), dict):
+            target = ("trigger", "position")
+        if target is None:
+            return False
+        return self.set_field(
+            index, target, [float(x), float(y)], snapshot=snapshot
+        )
+
+    def geometry(self, index: int):
+        """Мировые вершины объекта для отрисовки и выбора мышью."""
+
+        view = self.view(index)
+        visual = view.get("visual")
+        if isinstance(visual, dict):
+            position = visual.get("position") or [0, 0]
+            rotation = visual.get("rotation", 0) or 0
+            scale = visual.get("scale", 1) or 1
+            transform = view.get("transform")
+            polygon = transform.get("polygon") if isinstance(transform, dict) else None
+            try:
+                if polygon:
+                    return transform_polygon(polygon, position, rotation, scale)
+                return transform_polygon(
+                    _DEFAULT_POLYGON, position, rotation, scale
+                )
+            except (TypeError, ValueError):
+                return None
+
+        trigger = view.get("trigger")
+        if isinstance(trigger, dict) and trigger.get("polygon"):
+            try:
+                return transform_polygon(
+                    trigger["polygon"],
+                    trigger.get("position", [0, 0]),
+                    trigger.get("rotation", 0),
+                    trigger.get("scale", 1),
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def bounds(self, index: int):
+        polygon = self.geometry(index)
+        if not polygon:
+            return None
+        left, right, bottom, top = polygon_bounds(polygon)
+        return (left, bottom, right, top)
+
+    def scene_bounds(self):
+        boxes = [
+            box
+            for box in (self.bounds(index) for index in range(self.object_count()))
+            if box is not None
+        ]
+        if not boxes:
+            return None
+        return (
+            min(box[0] for box in boxes),
+            min(box[1] for box in boxes),
+            max(box[2] for box in boxes),
+            max(box[3] for box in boxes),
+        )
+
+    def _layer(self, index: int) -> float:
+        view = self.view(index)
+        visual = view.get("visual")
+        if isinstance(visual, dict):
+            try:
+                return float(visual.get("layer", 0) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
+
+    def layer(self, index: int) -> float:
+        """Слой объекта: по нему выбирается верхний объект под точкой."""
+
+        return self._layer(index)
+
+    def hit_test(self, x: float, y: float):
+        """Индекс верхнего объекта под точкой или None."""
+
+        best_index = None
+        best_key = None
+        for index in range(self.object_count()):
+            polygon = self.geometry(index)
+            if not polygon:
+                continue
+            if not convex_polygon_contains_point((x, y), polygon):
+                continue
+            key = (self._layer(index), index)
+            if best_key is None or key > best_key:
+                best_index, best_key = index, key
+        return best_index
+
+    def hit_test_box(self, left, bottom, right, top) -> list[int]:
+        """Индексы объектов, чьи габариты пересекают прямоугольник."""
+
+        found = []
+        for index in range(self.object_count()):
+            box = self.bounds(index)
+            if box is None:
+                continue
+            if (box[0] <= right and box[2] >= left
+                    and box[1] <= top and box[3] >= bottom):
+                found.append(index)
+        return found
+
+    # -- подписи ----------------------------------------------------------
+
+    def identity(self, index: int) -> dict:
+        view = self.view(index)
+        identity = view.get("id")
+        return identity if isinstance(identity, dict) else {}
+
+    def object_type(self, index: int) -> str:
+        return str(self.view(index).get("object_type", "?"))
+
+    def label(self, index: int) -> str:
+        identity = self.identity(index)
+        name = identity.get("name")
+        if name:
+            return str(name)
+        if self.is_prefab and self.path is not None:
+            return self.path.stem
+        return f"{self.object_type(index)} #{index + 1}"
+
+    def subtitle(self, index: int) -> str:
+        identity = self.identity(index)
+        class_name = identity.get("class")
+        if class_name:
+            return str(class_name)
+        return self.object_type(index)
+
+    def prefab_path(self, index: int):
+        if not self.is_scene:
+            return None
+        prefab = self.entry(index).get(PREFAB_FIELD)
+        return prefab if isinstance(prefab, str) else None
+
+    def existing_names(self) -> set[str]:
+        names = set()
+        for index in range(self.object_count()):
+            name = self.identity(index).get("name")
+            if name:
+                names.add(str(name))
+        return names
+
+    def unique_name(self, base: str) -> str:
+        names = self.existing_names()
+        if base not in names:
+            return base
+        counter = 2
+        while f"{base}_{counter}" in names:
+            counter += 1
+        return f"{base}_{counter}"
+
+    # -- операции со списком ---------------------------------------------
+
+    def select(self, index: int, *, add=False) -> None:
+        if index is None or not (0 <= index < self.object_count()):
+            if not add:
+                self.selection = []
+            return
+        if add:
+            if index in self.selection:
+                self.selection.remove(index)
+            else:
+                self.selection.append(index)
+        else:
+            self.selection = [index]
+
+    def select_all(self) -> None:
+        self.selection = list(range(self.object_count()))
+
+    def add_object(self, data: dict, index: int | None = None) -> int:
+        if not self.is_scene:
+            raise ValueError("В префаб нельзя добавить второй объект")
+        validate_object_data(resolve_prefab(copy.deepcopy(data)))
+        self.begin_edit()
+        if index is None:
+            index = len(self.data)
+        self.data.insert(index, data)
+        self._touch(structural=True)
+        return index
+
+    def add_new_object(self, object_type: str, x=0.0, y=0.0) -> int:
+        name = self.unique_name("object")
+        return self.add_object(
+            make_object(object_type, name, name, x, y)
+        )
+
+    def delete(self, indices=None) -> int:
+        if not self.is_scene:
+            raise ValueError("Корневой объект префаба удалить нельзя")
+        if indices is None:
+            indices = self.selection
+        indices = sorted({int(index) for index in indices}, reverse=True)
+        if not indices:
+            return 0
+        self.begin_edit()
+        removed = 0
+        for index in indices:
+            if 0 <= index < len(self.data):
+                del self.data[index]
+                removed += 1
+        if removed:
+            self._touch(structural=True)
+        self.selection = []
+        return removed
+
+    def duplicate(self, indices=None) -> list[int]:
+        if not self.is_scene:
+            raise ValueError("Префаб дублируется копированием файла")
+        if indices is None:
+            indices = self.selection
+        indices = sorted({int(index) for index in indices})
+        if not indices:
+            return []
+
+        self.begin_edit()
+        names = self.existing_names()
+        created = []
+        offset = 0
+        for index in indices:
+            source = copy.deepcopy(self.entry(index))
+            identity = self.identity(index)
+            original = identity.get("name")
+            if original:
+                base = f"{original}_copy"
+                name = base
+                counter = 2
+                while name in names:
+                    name = f"{base}_{counter}"
+                    counter += 1
+                names.add(name)
+                self._set_name(source, name)
+            insert_at = index + 1 + offset
+            self.data.insert(insert_at, source)
+            created.append(insert_at)
+            offset += 1
+
+        self._touch(structural=True)
+        self.selection = list(created)
+        return created
+
+    @staticmethod
+    def _set_name(entry: dict, name: str) -> None:
+        identity = entry.get("id")
+        if isinstance(identity, dict):
+            identity["name"] = name
+        else:
+            entry["id"] = {"name": name}
+
+    def create_prefab(self, index: int, path, *, overwrite=False) -> str:
+        """Выносит объект в отдельный JSON-файл и заменяет его ссылкой."""
+
+        if not self.is_scene:
+            raise ValueError("Префаб уже является отдельным файлом")
+        target = resolve_project_path(path)
+        if target == self.path:
+            raise ValueError("Нельзя перезаписать редактируемый файл префабом")
+        if target.exists() and not overwrite:
+            raise ValueError(f"Файл уже существует: {target}")
+
+        expanded = self.view(index)
+        validate_object_data(expanded)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(expanded, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        relative = project_relative(target)
+        instance = {PREFAB_FIELD: relative}
+        identity = expanded.get("id")
+        if isinstance(identity, dict):
+            instance["id"] = copy.deepcopy(identity)
+        position = self.position(index)
+        if position is not None and isinstance(expanded.get("visual"), dict):
+            instance["visual"] = {"position": [position[0], position[1]]}
+
+        self.begin_edit()
+        self.data[index] = instance
+        self._touch(structural=True)
+        return relative
+
+    def set_object_path(self, path) -> None:
+        self.path = resolve_project_path(path)
+
+    # -- проверка и сохранение -------------------------------------------
+
+    def validate(self) -> list[str]:
+        errors = []
+        for index in range(self.object_count()):
+            try:
+                data = resolve_prefab(copy.deepcopy(self.entry(index)))
+            except (TypeError, ValueError, OSError) as error:
+                errors.append(f"#{index + 1}: {error}")
+                continue
+            try:
+                validate_object_data(data)
+            except (TypeError, ValueError) as error:
+                errors.append(f"#{index + 1} {self.label(index)}: {error}")
+        return errors
+
+    def save(self, path=None, *, force=False) -> Path:
+        target = resolve_project_path(path) if path else self.path
+        if target is None:
+            raise ValueError("Не задан путь файла")
+        errors = self.validate()
+        if errors and not force:
+            raise ValueError(
+                "Сцена не проходит проверку:\n" + "\n".join(errors[:5])
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(self.data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.path = target
+        self._saved = copy.deepcopy(self.data)
+        self.dirty = False
+        self.revision += 1
+        return target

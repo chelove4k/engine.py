@@ -1,0 +1,1737 @@
+"""Визуальный редактор сцен и префабов pyengine.
+
+Запуск::
+
+    python editor.py access/scenes/scene1.json
+    python editor.py access/prefabs/crate.json
+
+Окно показывает мир так же, как рендерер: спрайты, слои, камеры, менеджеры
+и триггер-зоны.  Слева — список объектов, справа — инспектор, сверху —
+основные команды.  Правки пишутся прямо в JSON; у экземпляра префаба
+меняется только override, ссылка ``prefab`` сохраняется.
+
+Модуль зависит от Arcade, поэтому модель документа вынесена в
+``editor_model.py`` и покрыта обычными юнит-тестами.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+
+import arcade
+
+from config import PROJECT_DIR, resolve_project_path
+from editor_model import EditorDocument, project_relative
+
+WINDOW_TITLE = "pyengine · редактор сцен"
+WINDOW_WIDTH = 1500
+WINDOW_HEIGHT = 900
+
+HIER_W = 250
+INSP_W = 340
+TOOLBAR_H = 46
+STATUS_H = 26
+ROW_H = 23
+HEADER_H = 34
+
+MIN_ZOOM = 0.02
+MAX_ZOOM = 32.0
+
+COL_BG = (21, 25, 30)
+COL_VIEW = (26, 31, 37)
+COL_PANEL = (31, 37, 45)
+COL_PANEL_ALT = (38, 45, 54)
+COL_PANEL_HOVER = (49, 58, 70)
+COL_BORDER = (54, 65, 78)
+COL_TEXT = (230, 237, 243)
+COL_MUTED = (137, 150, 164)
+COL_DIM = (96, 107, 119)
+COL_ACCENT = (4, 152, 187)
+COL_ACCENT_SOFT = (53, 93, 166)
+COL_SELECT = (138, 231, 238)
+COL_ERROR = (238, 108, 108)
+COL_OK = (126, 214, 160)
+COL_GRID = (34, 41, 50)
+COL_GRID_MAJOR = (48, 58, 70)
+
+FONT = ("Segoe UI", "Arial")
+
+SHORTCUTS = [
+    ("ЛКМ", "выбрать объект и перетащить"),
+    ("Shift + ЛКМ", "добавить объект к выделению"),
+    ("ЛКМ по пустому месту", "рамка выделения"),
+    ("СКМ / ПКМ", "панорама"),
+    ("Колесо", "масштаб, в списках — прокрутка"),
+    ("F", "показать всю сцену"),
+    ("Стрелки", "сдвинуть на 1, Shift — на 10"),
+    ("Delete", "удалить выделенные объекты"),
+    ("Ctrl + D", "дублировать"),
+    ("Ctrl + Z / Ctrl + Shift + Z", "отмена / повтор"),
+    ("Ctrl + S / Ctrl + Shift + S", "сохранить / сохранить как"),
+    ("Ctrl + O", "открыть сцену или префаб"),
+    ("Ctrl + N", "новая сцена"),
+    ("Ctrl + A", "выделить всё"),
+    ("L", "подписи выделения"),
+    ("Клик по полю инспектора", "правка, Enter — применить"),
+    ("Средний клик по полю", "сбросить override префаба"),
+    ("F1 / ?", "эта справка"),
+]
+
+
+def _is_no_sprite(path) -> bool:
+    return path is None or (
+        isinstance(path, str) and path.strip().casefold() == "none"
+    )
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def _fmt(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(number - round(number)) < 1e-9:
+        return str(int(round(number)))
+    return f"{number:.3f}".rstrip("0").rstrip(".")
+
+
+class SceneEditor(arcade.Window):
+    def __init__(self, scene_path=None):
+        super().__init__(
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            WINDOW_TITLE,
+            resizable=True,
+            update_rate=1 / 60,
+            antialiasing=False,
+        )
+        try:
+            self.set_minimum_size(1024, 640)
+        except AttributeError:
+            pass
+        self.set_location(60, 40)
+
+        self.doc = (
+            EditorDocument.load(scene_path)
+            if scene_path
+            else EditorDocument.new()
+        )
+
+        self.cam_x = 0.0
+        self.cam_y = 0.0
+        self.cam_zoom = 1.0
+        self._make_cameras()
+
+        self._texts: dict = {}
+        self._textures: dict = {}
+        self._fallback = arcade.make_soft_square_texture(
+            64, (255, 0, 255, 255), center_alpha=255, outer_alpha=255
+        )
+
+        self._revision = -1
+        self._structure_revision = -1
+        self._dirty_indices: set[int] = set()
+        self._sprites: list = []
+        self._sprite_by_index: dict = {}
+        self._placeholder_by_index: dict = {}
+        self._sprite_layers: dict = {}
+        self._placeholders: list = []
+        self._hier_rows: list = []
+        self._hier_scroll = 0
+        self._insp_rows: list = []
+        self._buttons: list = []
+        self._mouse = (0.0, 0.0)
+        self._drag = None
+        self._pan = None
+        self._box = None
+        self._edit = None
+        self._prompt = None
+        self._picker = None
+        self._help = False
+        self._ctrl_down = False
+        self._force_save = False
+        self._show_labels = True
+        self._window_title = None
+        self._screenshot_path = None
+        self._exit_after_draw = False
+        self._self_test = False
+        self._self_test_result = None
+
+        self._status_text = ""
+        self._status_color = COL_MUTED
+        self._status_until = 0.0
+
+        self._rebuild_view_objects()
+        self._revision = self.doc.revision
+        self._structure_revision = self.doc.structural_revision
+        self.fit_view()
+        self.set_status(
+            f"Открыт {self.doc.title}. F1 — справка.", seconds=6.0
+        )
+
+    # -- служебное --------------------------------------------------------
+
+    def _make_cameras(self):
+        width, height = self.get_size()
+        self.world_camera = arcade.Camera2D(
+            position=(self.cam_x, self.cam_y), zoom=self.cam_zoom
+        )
+        self.gui_camera = arcade.Camera2D(
+            viewport=arcade.LBWH(0, 0, width, height),
+            position=(width / 2, height / 2),
+        )
+
+    def on_resize(self, width, height):
+        super().on_resize(width, height)
+        self._texts.clear()
+        self._make_cameras()
+
+    def set_status(self, text, *, error=False, ok=False, seconds=4.0):
+        self._status_text = text
+        self._status_color = COL_ERROR if error else (COL_OK if ok else COL_MUTED)
+        self._status_until = time.monotonic() + seconds
+
+    def text(
+        self,
+        value,
+        x,
+        y,
+        color=COL_TEXT,
+        size=13,
+        anchor_x="left",
+        anchor_y="top",
+        bold=False,
+    ):
+        key = (value, round(x, 1), round(y, 1), color, size, anchor_x, anchor_y, bold)
+        cached = self._texts.get(key)
+        if cached is None:
+            if len(self._texts) > 800:
+                self._texts.clear()
+            cached = arcade.Text(
+                value,
+                x,
+                y,
+                color=color,
+                font_size=size,
+                font_name=FONT,
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                bold=bold,
+            )
+            self._texts[key] = cached
+        cached.draw()
+
+    def _truncate(self, value, max_pixels, size=13):
+        value = str(value)
+        if len(value) * size * 0.56 <= max_pixels:
+            return value
+        limit = max(1, int(max_pixels / (size * 0.56)))
+        return value[: max(0, limit - 1)] + "…"
+
+    # -- координаты -------------------------------------------------------
+
+    def screen_to_world(self, x, y):
+        return (
+            self.cam_x + (x - self.width / 2) / self.cam_zoom,
+            self.cam_y + (y - self.height / 2) / self.cam_zoom,
+        )
+
+    def world_to_screen(self, x, y):
+        return (
+            self.width / 2 + (x - self.cam_x) * self.cam_zoom,
+            self.height / 2 + (y - self.cam_y) * self.cam_zoom,
+        )
+
+    def viewport_rect(self):
+        return (HIER_W, STATUS_H, self.width - INSP_W, self.height - TOOLBAR_H)
+
+    def in_viewport(self, x, y):
+        left, bottom, right, top = self.viewport_rect()
+        return left <= x <= right and bottom <= y <= top
+
+    def visible_world_rect(self):
+        left, bottom, right, top = self.viewport_rect()
+        x0, y0 = self.screen_to_world(left, bottom)
+        x1, y1 = self.screen_to_world(right, top)
+        return (x0, y0, x1, y1)
+
+    def fit_view(self):
+        boxes = []
+        for index in range(self.doc.object_count()):
+            box = self.doc.bounds(index)
+            if box is not None:
+                boxes.append(box)
+        for sprite in self._sprites:
+            boxes.append(
+                (sprite.left, sprite.bottom, sprite.right, sprite.top)
+            )
+        if not boxes:
+            self.cam_x, self.cam_y, self.cam_zoom = 0.0, 0.0, 1.0
+            return
+        left = min(box[0] for box in boxes)
+        bottom = min(box[1] for box in boxes)
+        right = max(box[2] for box in boxes)
+        top = max(box[3] for box in boxes)
+        width = max(right - left, 64.0)
+        height = max(top - bottom, 64.0)
+        view_left, view_bottom, view_right, view_top = self.viewport_rect()
+        zoom = min(
+            (view_right - view_left) / width,
+            (view_top - view_bottom) / height,
+        ) * 0.82
+        self.cam_zoom = _clamp(zoom, MIN_ZOOM, 16.0)
+        center_x = (left + right) / 2
+        center_y = (bottom + top) / 2
+        viewport_cx = (view_left + view_right) / 2
+        viewport_cy = (view_bottom + view_top) / 2
+        self.cam_x = center_x - (viewport_cx - self.width / 2) / self.cam_zoom
+        self.cam_y = center_y - (viewport_cy - self.height / 2) / self.cam_zoom
+
+    # -- документ ---------------------------------------------------------
+
+    def _open_document(self, document, message=None):
+        self.doc = document
+        self._revision = document.revision
+        self._structure_revision = document.structural_revision
+        self._dirty_indices.clear()
+        self._hier_scroll = 0
+        self._edit = None
+        self._drag = None
+        self._box = None
+        self._rebuild_view_objects()
+        self.fit_view()
+        self.set_status(message or f"Открыт {document.title}", ok=True)
+
+    def _clamp_selection(self):
+        limit = self.doc.object_count()
+        self.doc.selection = [
+            index for index in self.doc.selection if 0 <= index < limit
+        ]
+
+    def _sync(self):
+        if self._structure_revision != self.doc.structural_revision:
+            self._structure_revision = self.doc.structural_revision
+            self._revision = self.doc.revision
+            self._dirty_indices.clear()
+            self._clamp_selection()
+            self._rebuild_view_objects()
+            return
+        if self._revision != self.doc.revision:
+            self._revision = self.doc.revision
+        if self._dirty_indices:
+            for index in sorted(self._dirty_indices):
+                self._refresh_index(index)
+            self._dirty_indices.clear()
+
+    def _build_index(self, index):
+        """Возвращает ``("sprite", sprite)`` или ``("placeholder", tuple)``."""
+
+        try:
+            view = self.doc.view(index)
+        except Exception:
+            return ("placeholder", (index, "error", None, None))
+
+        visual = view.get("visual")
+        if isinstance(visual, dict):
+            position = visual.get("position") or [0, 0]
+            if not _is_no_sprite(visual.get("sprite")):
+                texture = self._texture(visual.get("sprite"))
+                if texture is not None:
+                    sprite = arcade.Sprite(
+                        path_or_texture=texture,
+                        scale=float(visual.get("scale", 1) or 1),
+                        angle=float(visual.get("rotation", 0) or 0),
+                    )
+                    try:
+                        sprite.center_x = float(position[0])
+                        sprite.center_y = float(position[1])
+                    except (TypeError, ValueError):
+                        sprite.center_x = 0.0
+                        sprite.center_y = 0.0
+                    alpha = _clamp(float(visual.get("alpha", 1) or 0), 0.0, 1.0)
+                    sprite.alpha = int(alpha * 255)
+                    return ("sprite", sprite, float(visual.get("layer", 0) or 0))
+            return (
+                "placeholder",
+                (index, "visual", self.doc.geometry(index), position),
+            )
+
+        if isinstance(view.get("trigger"), dict):
+            return (
+                "placeholder",
+                (index, "trigger", self.doc.geometry(index), self.doc.position(index)),
+            )
+        if isinstance(view.get("scripting"), dict):
+            return (
+                "placeholder",
+                (index, "manager", None, self.doc.position(index)),
+            )
+        return ("placeholder", (index, "empty", None, None))
+
+    def _rebuild_view_objects(self):
+        self._sprite_by_index = {}
+        self._sprite_layers = {}
+        self._placeholder_by_index = {}
+        for index in range(self.doc.object_count()):
+            self._apply_built(index, self._build_index(index))
+        self._resort_sprites()
+
+    def _apply_built(self, index, built):
+        if built[0] == "sprite":
+            self._sprite_by_index[index] = built[1]
+            self._sprite_layers[index] = built[2]
+        else:
+            self._placeholder_by_index[index] = built[1]
+
+    def _refresh_index(self, index):
+        self._sprite_by_index.pop(index, None)
+        self._sprite_layers.pop(index, None)
+        self._placeholder_by_index.pop(index, None)
+        self._apply_built(index, self._build_index(index))
+        self._resort_sprites()
+
+    def _resort_sprites(self):
+        self._sprites = [
+            self._sprite_by_index[index]
+            for index in sorted(
+                self._sprite_by_index,
+                key=lambda index: (self._sprite_layers.get(index, 0.0), index),
+            )
+        ]
+
+    def _move_sprite(self, index, x, y):
+        sprite = self._sprite_by_index.get(index)
+        if sprite is not None:
+            sprite.center_x = float(x)
+            sprite.center_y = float(y)
+
+    def _hit_test(self, x, y):
+        """Верхний объект под точкой: спрайт или геометрия сцены."""
+
+        best = None
+        best_key = None
+        for index, sprite in self._sprite_by_index.items():
+            if (sprite.left <= x <= sprite.right
+                    and sprite.bottom <= y <= sprite.top):
+                key = (self._sprite_layers.get(index, 0.0), index)
+                if best_key is None or key > best_key:
+                    best, best_key = index, key
+        fallback = self.doc.hit_test(x, y)
+        if fallback is not None:
+            key = (self.doc.layer(fallback), fallback)
+            if best_key is None or key > best_key:
+                best, best_key = fallback, key
+        return best
+
+    def _texture(self, path):
+        try:
+            resolved = str(resolve_project_path(path))
+        except Exception:
+            return self._fallback
+        if resolved in self._textures:
+            return self._textures[resolved]
+        try:
+            texture = arcade.load_texture(resolved)
+        except Exception:
+            texture = self._fallback
+        self._textures[resolved] = texture
+        return texture
+
+    # -- отрисовка --------------------------------------------------------
+
+    def on_draw(self):
+        self._sync()
+        self.clear(color=COL_BG)
+        self._draw_world()
+        self.gui_camera.use()
+        self._draw_chrome()
+        self._draw_toolbar()
+        self._draw_hierarchy()
+        self._draw_inspector()
+        self._draw_labels()
+        self._draw_status()
+        if self._picker is not None:
+            self._draw_picker()
+        if self._help:
+            self._draw_help()
+        if self._prompt is not None:
+            self._draw_prompt()
+
+        if self._screenshot_path is not None:
+            image = arcade.get_image()
+            image.save(self._screenshot_path)
+            print(f"editor: снимок сохранён в {self._screenshot_path}")
+            self._screenshot_path = None
+        if self._self_test:
+            self._self_test = False
+            self._self_test_result = _run_self_test(self)
+            arcade.exit()
+        if self._exit_after_draw:
+            self._exit_after_draw = False
+            arcade.exit()
+
+    def _draw_world(self):
+        self.world_camera.position = (self.cam_x, self.cam_y)
+        self.world_camera.zoom = self.cam_zoom
+        self.world_camera.use()
+
+        self._draw_grid()
+        for sprite in self._sprites:
+            arcade.draw_sprite(sprite, alpha=sprite.alpha)
+        self._draw_placeholders()
+        self._draw_selection()
+
+    def _draw_grid(self):
+        left, bottom, right, top = self.visible_world_rect()
+        step = 64.0
+        while step * self.cam_zoom < 26:
+            step *= 2
+        while step * self.cam_zoom > 220:
+            step /= 2
+
+        if (right - left) / step < 400:
+            x = math.floor(left / step) * step
+            while x <= right:
+                color = COL_GRID_MAJOR if abs(x) < 1e-9 else COL_GRID
+                arcade.draw_line(x, bottom, x, top, color, 1)
+                x += step
+        if (top - bottom) / step < 400:
+            y = math.floor(bottom / step) * step
+            while y <= top:
+                color = COL_GRID_MAJOR if abs(y) < 1e-9 else COL_GRID
+                arcade.draw_line(left, y, right, y, color, 1)
+                y += step
+
+    def _draw_placeholders(self):
+        for index, kind, polygon, position in self._placeholder_by_index.values():
+            if kind == "trigger" and polygon:
+                arcade.draw_polygon_filled(polygon, (*COL_ACCENT, 36))
+                arcade.draw_polygon_outline(polygon, COL_ACCENT, 1.5)
+                if position is not None:
+                    arcade.draw_circle_filled(position[0], position[1], 3, COL_ACCENT)
+            elif kind == "manager" and position is not None:
+                x, y = position
+                arcade.draw_polygon_filled(
+                    [(x, y + 9), (x + 9, y), (x, y - 9), (x - 9, y)],
+                    COL_ACCENT_SOFT,
+                )
+            elif kind == "visual" and position is not None:
+                try:
+                    half = 16.0
+                    polygon = polygon or [
+                        (position[0] - half, position[1] - half),
+                        (position[0] + half, position[1] - half),
+                        (position[0] + half, position[1] + half),
+                        (position[0] - half, position[1] + half),
+                    ]
+                    arcade.draw_polygon_outline(polygon, COL_DIM, 1)
+                except (TypeError, ValueError):
+                    pass
+            elif kind == "error" and position is None:
+                continue
+
+    def _draw_selection(self):
+        for index in self.doc.selection:
+            sprite = self._sprite_by_index.get(index)
+            if sprite is not None:
+                arcade.draw_lbwh_rectangle_outline(
+                    sprite.left, sprite.bottom, sprite.width, sprite.height,
+                    COL_SELECT, 2,
+                )
+                polygon = self.doc.geometry(index)
+                if polygon:
+                    arcade.draw_polygon_outline(polygon, (*COL_SELECT, 110), 1)
+            else:
+                polygon = self.doc.geometry(index)
+                if polygon:
+                    arcade.draw_polygon_outline(polygon, COL_SELECT, 2)
+            position = self.doc.position(index)
+            if position is not None:
+                x, y = position
+                arcade.draw_circle_filled(x, y, 4, COL_SELECT)
+                arcade.draw_line(x - 10, y, x + 10, y, COL_SELECT, 1)
+                arcade.draw_line(x, y - 10, x, y + 10, COL_SELECT, 1)
+
+        if self._box is not None:
+            x0, y0, x1, y1 = self._box
+            arcade.draw_lbwh_rectangle_outline(
+                min(x0, x1), min(y0, y1),
+                abs(x1 - x0), abs(y1 - y0),
+                COL_SELECT, 1,
+            )
+
+    def _draw_chrome(self):
+        width, height = self.width, self.height
+        panel_bottom = STATUS_H
+        panel_top = height - TOOLBAR_H
+
+        arcade.draw_lbwh_rectangle_filled(0, panel_top, width, TOOLBAR_H, COL_PANEL)
+        arcade.draw_line(0, panel_top, width, panel_top, COL_BORDER, 1)
+
+        arcade.draw_lbwh_rectangle_filled(
+            0, panel_bottom, HIER_W, panel_top - panel_bottom, COL_PANEL
+        )
+        arcade.draw_line(HIER_W, panel_bottom, HIER_W, panel_top, COL_BORDER, 1)
+
+        arcade.draw_lbwh_rectangle_filled(
+            width - INSP_W, panel_bottom, INSP_W, panel_top - panel_bottom, COL_PANEL
+        )
+        arcade.draw_line(
+            width - INSP_W, panel_bottom, width - INSP_W, panel_top, COL_BORDER, 1
+        )
+
+        arcade.draw_lbwh_rectangle_filled(0, 0, width, STATUS_H, COL_PANEL)
+        arcade.draw_line(0, STATUS_H, width, STATUS_H, COL_BORDER, 1)
+
+    # -- панели -----------------------------------------------------------
+
+    def _toolbar_items(self):
+        has_selection = bool(self.doc.selection)
+        return [
+            ("Новая", self.action_new, True),
+            ("Открыть", self.action_open, True),
+            ("Сохранить", self.action_save, True),
+            (
+                "В префаб",
+                self.action_create_prefab,
+                self.doc.is_scene and len(self.doc.selection) == 1,
+            ),
+            ("Дубль", self.action_duplicate, self.doc.is_scene and has_selection),
+            ("Удалить", self.action_delete, self.doc.is_scene and has_selection),
+            ("Отмена", self.action_undo, bool(self.doc.undo_stack)),
+            ("Повтор", self.action_redo, bool(self.doc.redo_stack)),
+            ("Проверить", self.action_validate, True),
+            ("?", self.action_help, True),
+        ]
+
+    def _draw_toolbar(self):
+        width, height = self.width, self.height
+        top = height - TOOLBAR_H
+
+        mode = "префаб" if self.doc.is_prefab else "сцена"
+        self.text(
+            self._truncate(self.doc.title, HIER_W - 96, 12),
+            12, top + TOOLBAR_H / 2,
+            COL_TEXT, 12, anchor_y="center", bold=True,
+        )
+        self.text(
+            mode, HIER_W - 12, top + TOOLBAR_H / 2,
+            COL_MUTED, 10, anchor_x="right", anchor_y="center",
+        )
+
+        x = HIER_W + 10
+        y = top + 9
+        button_height = TOOLBAR_H - 18
+        self._buttons = []
+        for label, action, enabled in self._toolbar_items():
+            button_width = max(58, int(len(label) * 7.4) + 20)
+            hover = (
+                x <= self._mouse[0] <= x + button_width
+                and y <= self._mouse[1] <= y + button_height
+            )
+            if not enabled:
+                fill = COL_PANEL_ALT
+                color = COL_DIM
+            elif hover:
+                fill = COL_ACCENT
+                color = (255, 255, 255)
+            else:
+                fill = COL_PANEL_ALT
+                color = COL_TEXT
+            arcade.draw_lbwh_rectangle_filled(
+                x, y, button_width, button_height, fill
+            )
+            self.text(
+                label, x + button_width / 2, y + button_height / 2,
+                color, 12, anchor_x="center", anchor_y="center",
+            )
+            self._buttons.append(
+                ((x, y, x + button_width, y + button_height), action, enabled)
+            )
+            x += button_width + 6
+
+    def _draw_hierarchy(self):
+        width, height = self.width, self.height
+        panel_top = height - TOOLBAR_H
+        list_top = panel_top - HEADER_H
+        list_bottom = STATUS_H + 4
+
+        count = self.doc.object_count()
+        self.text("ОБЪЕКТЫ", 12, panel_top - 12, COL_MUTED, 11, bold=True)
+        self.text(str(count), HIER_W - 12, panel_top - 12, COL_MUTED, 11, anchor_x="right")
+
+        visible = max(1, int((list_top - list_bottom) // ROW_H))
+        max_scroll = max(0, count - visible)
+        self._hier_scroll = _clamp(self._hier_scroll, 0, max_scroll)
+        self._hier_rows = []
+
+        for row in range(visible):
+            index = row + self._hier_scroll
+            if index >= count:
+                break
+            row_top = list_top - row * ROW_H
+            row_bottom = row_top - ROW_H
+            hover = (
+                0 <= self._mouse[0] <= HIER_W
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            if index in self.doc.selection:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT if row % 2 else COL_PANEL
+            arcade.draw_lbwh_rectangle_filled(
+                4, row_bottom + 1, HIER_W - 8, ROW_H - 2, fill
+            )
+
+            self.text(
+                str(index + 1), 12, (row_top + row_bottom) / 2,
+                COL_DIM, 10, anchor_y="center",
+            )
+            combined = self.doc.label(index)
+            subtitle = self.doc.subtitle(index)
+            if subtitle and subtitle != combined:
+                combined = f"{combined} · {subtitle}"
+            self.text(
+                self._truncate(combined, HIER_W - 46, 12),
+                34, (row_top + row_bottom) / 2,
+                COL_TEXT, 12, anchor_y="center",
+            )
+            self._hier_rows.append((row_bottom, row_top, index))
+
+        if max_scroll > 0:
+            track_top = list_top - 4
+            track_bottom = list_bottom + 4
+            track_height = track_top - track_bottom
+            thumb_height = max(
+                20.0, track_height * visible / max(1, count)
+            )
+            offset = (
+                (track_height - thumb_height)
+                * self._hier_scroll / max_scroll
+            )
+            arcade.draw_lbwh_rectangle_filled(
+                HIER_W - 6, track_top - thumb_height - offset, 3, thumb_height,
+                COL_BORDER,
+            )
+
+    def _inspector_fields(self, index):
+        view = self.doc.view(index)
+        rows = []
+
+        def add(key, label, value, apply=None, path=None):
+            rows.append({
+                "key": key,
+                "label": label,
+                "value": value,
+                "apply": apply,
+                "path": path,
+            })
+
+        object_type = str(view.get("object_type", "?"))
+        add("type", "Тип", object_type)
+
+        identity = view.get("id")
+        if isinstance(identity, dict):
+            add(
+                "name", "Имя", str(identity.get("name", "")),
+                lambda text: self.doc.set_field(index, ("id", "name"), text),
+                ("id", "name"),
+            )
+            add(
+                "class", "Класс", str(identity.get("class", "")),
+                lambda text: self.doc.set_field(index, ("id", "class"), text),
+                ("id", "class"),
+            )
+
+        visual = view.get("visual")
+        if isinstance(visual, dict):
+            position = visual.get("position") or [0, 0]
+            try:
+                pos_x, pos_y = float(position[0]), float(position[1])
+            except (TypeError, ValueError, IndexError):
+                pos_x, pos_y = 0.0, 0.0
+            add("x", "X", _fmt(pos_x), lambda text: self._set_axis(index, 0, text), ("visual", "position"))
+            add("y", "Y", _fmt(pos_y), lambda text: self._set_axis(index, 1, text), ("visual", "position"))
+            add(
+                "scale", "Масштаб", _fmt(visual.get("scale", 1)),
+                lambda text: self._set_number(index, ("visual", "scale"), text),
+                ("visual", "scale"),
+            )
+            add(
+                "rotation", "Поворот", _fmt(visual.get("rotation", 0)),
+                lambda text: self._set_number(index, ("visual", "rotation"), text),
+                ("visual", "rotation"),
+            )
+            add(
+                "alpha", "Альфа", _fmt(visual.get("alpha", 1)),
+                lambda text: self._set_number(index, ("visual", "alpha"), text),
+                ("visual", "alpha"),
+            )
+            add(
+                "layer", "Слой", _fmt(visual.get("layer", 0)),
+                lambda text: self._set_number(index, ("visual", "layer"), text),
+                ("visual", "layer"),
+            )
+            add(
+                "sprite", "Спрайт", str(visual.get("sprite", "")),
+                lambda text: self.doc.set_field(index, ("visual", "sprite"), text),
+                ("visual", "sprite"),
+            )
+
+        trigger = view.get("trigger")
+        if isinstance(trigger, dict):
+            position = trigger.get("position") or [0, 0]
+            try:
+                trig_x, trig_y = float(position[0]), float(position[1])
+            except (TypeError, ValueError, IndexError):
+                trig_x, trig_y = 0.0, 0.0
+            add("tx", "X зоны", _fmt(trig_x), lambda text: self._set_axis(index, 0, text), ("trigger", "position"))
+            add("ty", "Y зоны", _fmt(trig_y), lambda text: self._set_axis(index, 1, text), ("trigger", "position"))
+            add(
+                "tscale", "Масштаб зоны", _fmt(trigger.get("scale", 1)),
+                lambda text: self._set_number(index, ("trigger", "scale"), text),
+                ("trigger", "scale"),
+            )
+
+        scripting = view.get("scripting")
+        if isinstance(scripting, dict):
+            scripts = scripting.get("scripts") or []
+            add(
+                "scripts", "Скрипты", ", ".join(str(path) for path in scripts),
+                lambda text: self.doc.set_field(
+                    index, ("scripting", "scripts"),
+                    [part.strip() for part in text.split(",") if part.strip()],
+                ),
+                ("scripting", "scripts"),
+            )
+            network = scripting.get("network")
+            if isinstance(network, dict):
+                add(
+                    "network", "Сеть",
+                    f"{network.get('authority', '?')} / {network.get('replication', '?')}",
+                )
+
+        components = [
+            name for name in view
+            if isinstance(name, str)
+            and not name.startswith("_")
+            and name not in {
+                "object_type", "id", "visual", "scripting", "transform",
+                "trigger", "components", "prefab",
+            }
+        ]
+        if components:
+            add("components", "Компоненты", ", ".join(components))
+
+        prefab = self.doc.prefab_path(index)
+        if prefab:
+            add("prefab", "Префаб", prefab)
+
+        return rows
+
+    def _draw_inspector(self):
+        width, height = self.width, self.height
+        panel_top = height - TOOLBAR_H
+        left = width - INSP_W
+        kind = "префаб" if self.doc.is_prefab else "сцена"
+
+        self.text("ИНСПЕКТОР", left + 12, panel_top - 12, COL_MUTED, 11, bold=True)
+        self.text(kind, width - 12, panel_top - 12, COL_DIM, 10, anchor_x="right")
+
+        y = panel_top - HEADER_H
+        self._insp_rows = []
+
+        if not self.doc.selection:
+            self.text(
+                "Выберите объект на сцене", left + 12, y - 8, COL_MUTED, 12
+            )
+            self.text(
+                "или в списке слева.", left + 12, y - 28, COL_MUTED, 12
+            )
+            self.text(
+                "Правки пишутся в JSON.", left + 12, y - 48, COL_DIM, 11
+            )
+            return
+
+        if len(self.doc.selection) > 1:
+            self.text(
+                f"Выбрано объектов: {len(self.doc.selection)}",
+                left + 12, y - 8, COL_SELECT, 11,
+            )
+            y -= 22
+
+        index = self.doc.selection[-1]
+        rows = self._inspector_fields(index)
+
+        for row in rows:
+            row_top = y
+            row_bottom = y - ROW_H
+            if row_bottom < STATUS_H:
+                break
+            editable = row["apply"] is not None
+            hovered = (
+                left <= self._mouse[0] <= width
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            editing = (
+                self._edit is not None
+                and self._edit["index"] == index
+                and self._edit["key"] == row["key"]
+            )
+            if editing:
+                fill = COL_ACCENT_SOFT
+            elif hovered and editable:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT if len(self._insp_rows) % 2 else COL_PANEL
+            arcade.draw_lbwh_rectangle_filled(
+                left + 6, row_bottom + 1, INSP_W - 12, ROW_H - 2, fill
+            )
+
+            label_x = left + 14
+            override = (
+                row["path"] is not None
+                and self.doc.has_override(index, row["path"])
+            )
+            if override:
+                arcade.draw_circle_filled(left + 9, row_bottom + ROW_H / 2, 2.5, COL_ACCENT)
+                label_x = left + 18
+
+            center = row_bottom + ROW_H / 2
+            self.text(row["label"], label_x, center, COL_MUTED, 11, anchor_y="center")
+
+            if editing:
+                value_color = (255, 255, 255)
+                value_text = self._edit["buffer"] + "▏"
+            else:
+                value_color = COL_TEXT if editable else COL_DIM
+                value_text = self._truncate(row["value"], INSP_W - 140, 11)
+            if editable and not editing:
+                value_color = COL_SELECT
+            self.text(
+                value_text, width - 14, center, value_color, 11,
+                anchor_x="right", anchor_y="center",
+            )
+            self._insp_rows.append((row_bottom, row_top, row))
+            y -= ROW_H
+
+        self.text(
+            f"#{index + 1} · {self.doc.object_type(index)}",
+            left + 12, STATUS_H + 12, COL_DIM, 10,
+        )
+
+    def _draw_labels(self):
+        if not self._show_labels:
+            return
+        for index in self.doc.selection:
+            position = self.doc.position(index)
+            if position is None:
+                continue
+            x, y = self.world_to_screen(*position)
+            left, bottom, right, top = self.viewport_rect()
+            if not (left <= x <= right and bottom <= y <= top):
+                continue
+            text = self.doc.label(index)
+            self.text(
+                text, x, y + 16, COL_SELECT, 11,
+                anchor_x="center", anchor_y="bottom", bold=True,
+            )
+
+    def _draw_status(self):
+        width = self.width
+        if self._status_text and (
+            time.monotonic() <= self._status_until
+            or self._status_color in (COL_ERROR, COL_OK)
+        ):
+            text = self._status_text
+            color = self._status_color
+        else:
+            text = "ЛКМ — выбрать · СКМ — панорама · колесо — масштаб · F1 — справка"
+            color = COL_MUTED
+        self.text(self._truncate(text, width - 320, 11), 12, STATUS_H / 2, color, 11, anchor_y="center")
+
+        world_x, world_y = self.screen_to_world(*self._mouse)
+        self.text(
+            f"x {world_x:.1f}   y {world_y:.1f}      масштаб {self.cam_zoom * 100:.0f}%",
+            width - 12, STATUS_H / 2, COL_DIM, 11,
+            anchor_x="right", anchor_y="center",
+        )
+
+    # -- модальные окна ---------------------------------------------------
+
+    def _modal_background(self):
+        arcade.draw_lbwh_rectangle_filled(
+            0, 0, self.width, self.height, (0, 0, 0, 150)
+        )
+
+    def _draw_help(self):
+        self._modal_background()
+        width = 640
+        height = min(560, self.height - 80)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+
+        self.text("Редактор сцен pyengine", left + 24, bottom + height - 24, COL_TEXT, 16, bold=True)
+        y = bottom + height - 60
+        for keys, description in SHORTCUTS:
+            self.text(keys, left + 24, y, COL_SELECT, 11)
+            self.text(description, left + 250, y, COL_TEXT, 11)
+            y -= 24
+        self.text(
+            "Любая клавиша — закрыть", left + 24, bottom + 16, COL_DIM, 11
+        )
+
+    def _draw_prompt(self):
+        self._modal_background()
+        width = 640
+        height = 150
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+
+        prompt = self._prompt
+        self.text(prompt["title"], left + 20, bottom + height - 22, COL_TEXT, 14, bold=True)
+        self.text(prompt.get("hint", ""), left + 20, bottom + height - 46, COL_MUTED, 11)
+
+        arcade.draw_lbwh_rectangle_filled(
+            left + 20, bottom + 54, width - 40, 30, COL_BG
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left + 20, bottom + 54, width - 40, 30, COL_ACCENT, 1
+        )
+        self.text(
+            self._truncate(prompt["buffer"] + "▏", width - 60, 13),
+            left + 30, bottom + 69, COL_TEXT, 13, anchor_y="center",
+        )
+        self.text(
+            "Enter — подтвердить · Esc — отмена",
+            left + 20, bottom + 20, COL_DIM, 11,
+        )
+
+    def _draw_picker(self):
+        self._modal_background()
+        width = 640
+        height = min(560, self.height - 80)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+
+        picker = self._picker
+        self.text("Открыть сцену или префаб", left + 20, bottom + height - 22, COL_TEXT, 14, bold=True)
+        self.text(
+            f"{len(picker['items'])} файлов · Enter — открыть · Esc — отмена",
+            left + 20, bottom + height - 46, COL_MUTED, 11,
+        )
+
+        list_top = bottom + height - 66
+        list_bottom = bottom + 24
+        rows = max(1, int((list_top - list_bottom) // 24))
+        picker["rows"] = rows
+        max_scroll = max(0, len(picker["items"]) - rows)
+        picker["scroll"] = _clamp(picker.get("scroll", 0), 0, max_scroll)
+        picker["index"] = _clamp(picker.get("index", 0), 0, max(0, len(picker["items"]) - 1))
+        picker["row_rects"] = []
+
+        for row in range(rows):
+            item_index = row + picker["scroll"]
+            if item_index >= len(picker["items"]):
+                break
+            name, subtitle, _path = picker["items"][item_index]
+            row_top = list_top - row * 24
+            row_bottom = row_top - 24
+            selected = item_index == picker["index"]
+            hover = (
+                left + 12 <= self._mouse[0] <= left + width - 12
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            if selected:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT if row % 2 else COL_PANEL
+            arcade.draw_lbwh_rectangle_filled(
+                left + 12, row_bottom + 1, width - 24, 22, fill
+            )
+            self.text(name, left + 24, row_bottom + 12, COL_TEXT, 12, anchor_y="center")
+            self.text(
+                subtitle, left + width - 24, row_bottom + 12, COL_DIM, 10,
+                anchor_x="right", anchor_y="center",
+            )
+            picker["row_rects"].append((row_bottom, row_top, item_index))
+
+    # -- действия ---------------------------------------------------------
+
+    def action_new(self):
+        self._prompt = {
+            "title": "Новый файл",
+            "hint": "Путь сцены или префаба. Слово «prefab» в пути создаёт префаб.",
+            "buffer": "access/scenes/new_scene.json",
+            "on_submit": self._create_new,
+        }
+
+    def _create_new(self, path_text):
+        path_text = path_text.strip()
+        if not path_text:
+            raise ValueError("Пустой путь")
+        target = resolve_project_path(path_text)
+        if target.exists():
+            raise ValueError(f"Файл уже существует: {target.name}")
+        if "prefab" in path_text.casefold():
+            document = EditorDocument.new_prefab(target)
+        else:
+            document = EditorDocument.new(target)
+        self._open_document(document, "Создан новый файл — не забудьте сохранить")
+
+    def action_open(self):
+        items = []
+        for folder, tag in (
+            (PROJECT_DIR / "access" / "scenes", "сцена"),
+            (PROJECT_DIR / "access" / "prefabs", "префаб"),
+        ):
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.glob("*.json")):
+                items.append(
+                    (path.name, f"{tag} · {project_relative(path)}", path)
+                )
+        if not items:
+            self.set_status("Нет файлов сцен или префабов", error=True)
+            return
+        self._picker = {"items": items, "index": 0, "scroll": 0}
+
+    def _open_picker_item(self):
+        picker = self._picker
+        if not picker or not picker["items"]:
+            return
+        _name, _subtitle, path = picker["items"][picker["index"]]
+        try:
+            document = EditorDocument.load(path)
+        except Exception as error:
+            self.set_status(f"Не удалось открыть: {error}", error=True)
+            self._picker = None
+            return
+        self._picker = None
+        self._open_document(document)
+
+    def action_save(self):
+        if self.doc.path is None:
+            self.action_save_as()
+            return
+        self._save_current()
+
+    def action_save_as(self):
+        default = (
+            project_relative(self.doc.path)
+            if self.doc.path is not None
+            else "access/scenes/new_scene.json"
+        )
+        self._prompt = {
+            "title": "Сохранить как",
+            "hint": "Путь относительно каталога проекта",
+            "buffer": default,
+            "on_submit": self._save_as,
+        }
+
+    def _save_as(self, path_text):
+        path_text = path_text.strip()
+        if not path_text:
+            raise ValueError("Пустой путь")
+        self.doc.save(path_text, force=self._force_save)
+        self._force_save = False
+        self.set_status(f"Сохранено: {self.doc.title}", ok=True)
+
+    def _save_current(self):
+        try:
+            self.doc.save(force=self._force_save)
+        except ValueError as error:
+            if "не проходит проверку" in str(error) and not self._force_save:
+                self._force_save = True
+                self.set_status(
+                    f"{error} — Ctrl+S ещё раз, чтобы сохранить всё равно",
+                    error=True, seconds=12.0,
+                )
+                return
+            self.set_status(str(error), error=True, seconds=8.0)
+            return
+        self._force_save = False
+        self.set_status(f"Сохранено: {self.doc.title}", ok=True)
+
+    def action_create_prefab(self):
+        if not self.doc.is_scene or len(self.doc.selection) != 1:
+            return
+        index = self.doc.selection[0]
+        name = "".join(
+            character if character.isalnum() or character in "-_" else "_"
+            for character in self.doc.label(index)
+        )
+        self._prompt = {
+            "title": "Вынести объект в префаб",
+            "hint": "Будет создан JSON-префаб, а в сцене останется ссылка на него.",
+            "buffer": f"access/prefabs/{name}.json",
+            "on_submit": lambda text: self._create_prefab(index, text),
+        }
+
+    def _create_prefab(self, index, path_text):
+        path_text = path_text.strip()
+        if not path_text:
+            raise ValueError("Пустой путь")
+        relative = self.doc.create_prefab(index, path_text, overwrite=True)
+        self.set_status(f"Объект вынесен в префаб: {relative}", ok=True)
+
+    def action_duplicate(self):
+        try:
+            self.doc.duplicate()
+        except ValueError as error:
+            self.set_status(str(error), error=True)
+            return
+        self.set_status("Объекты продублированы", ok=True)
+
+    def action_delete(self):
+        try:
+            count = self.doc.delete()
+        except ValueError as error:
+            self.set_status(str(error), error=True)
+            return
+        if count:
+            self.set_status(f"Удалено объектов: {count}", ok=True)
+
+    def action_undo(self):
+        if self.doc.undo():
+            self.set_status("Отменено", ok=True)
+        else:
+            self.set_status("Отменять нечего")
+
+    def action_redo(self):
+        if self.doc.redo():
+            self.set_status("Повторено", ok=True)
+        else:
+            self.set_status("Повторять нечего")
+
+    def action_validate(self):
+        errors = self.doc.validate()
+        if not errors:
+            self.set_status("Проверка пройдена: ошибок нет", ok=True)
+            return
+        head = " · ".join(errors[:2])
+        tail = f" (всего {len(errors)})" if len(errors) > 2 else ""
+        self.set_status(f"Ошибки: {head}{tail}", error=True, seconds=10.0)
+
+    def action_help(self):
+        self._help = True
+
+    # -- правка полей -----------------------------------------------------
+
+    def _set_axis(self, index, axis, text):
+        position = self.doc.position(index)
+        if position is None:
+            raise ValueError("У объекта нет позиции")
+        value = float(text)
+        x, y = position
+        if axis == 0:
+            x = value
+        else:
+            y = value
+        self.doc.set_position(index, x, y)
+
+    def _set_number(self, index, path, text):
+        self.doc.set_field(index, path, float(text))
+
+    def _start_edit(self, index, row):
+        self._edit = {
+            "index": index,
+            "key": row["key"],
+            "buffer": str(row["value"]),
+            "replace": True,
+            "apply": row["apply"],
+        }
+
+    def _commit_edit(self):
+        edit = self._edit
+        self._edit = None
+        if edit is None:
+            return
+        try:
+            edit["apply"](edit["buffer"].strip())
+        except Exception as error:
+            self.set_status(f"Не удалось изменить: {error}", error=True)
+            return
+        self._dirty_indices.add(edit["index"])
+        position = self.doc.position(edit["index"])
+        if position is not None:
+            self._move_sprite(edit["index"], *position)
+
+    def _cancel_edit(self):
+        self._edit = None
+
+    def _nudge(self, dx, dy):
+        movable = [
+            index for index in self.doc.selection
+            if self.doc.position(index) is not None
+        ]
+        if not movable:
+            return
+        self.doc.begin_edit()
+        for index in movable:
+            x, y = self.doc.position(index)
+            self.doc.set_position(index, x + dx, y + dy, snapshot=False)
+            self._move_sprite(index, x + dx, y + dy)
+
+    # -- ввод -------------------------------------------------------------
+
+    def on_update(self, delta_time):
+        title = f"pyengine · редактор — {self.doc.title}"
+        if title != self._window_title:
+            self._window_title = title
+            try:
+                self.set_caption(title)
+            except Exception:
+                pass
+        self._sync()
+
+    def on_mouse_motion(self, x, y, dx, dy):
+        self._mouse = (x, y)
+
+    def on_mouse_press(self, x, y, button, modifiers):
+        self._mouse = (x, y)
+        if self._help:
+            self._help = False
+            return
+        if self._prompt is not None:
+            return
+        if self._picker is not None:
+            self._picker_press(x, y)
+            return
+        if self._edit is not None:
+            self._commit_edit()
+
+        for (left, bottom, right, top), action, enabled in self._buttons:
+            if left <= x <= right and bottom <= y <= top:
+                if enabled:
+                    action()
+                return
+
+        if self._in_hierarchy(x, y):
+            self._hierarchy_press(x, y, modifiers)
+            return
+
+        if self._in_inspector(x, y):
+            self._inspector_press(x, y, button)
+            return
+
+        if not self.in_viewport(x, y):
+            return
+
+        if button in (arcade.MOUSE_BUTTON_MIDDLE, arcade.MOUSE_BUTTON_RIGHT):
+            self._pan = (x, y, self.cam_x, self.cam_y)
+            return
+
+        if button != arcade.MOUSE_BUTTON_LEFT:
+            return
+
+        world_x, world_y = self.screen_to_world(x, y)
+        index = self._hit_test(world_x, world_y)
+        if index is None:
+            if not (modifiers & arcade.key.MOD_SHIFT):
+                self.doc.selection = []
+            self._box = [world_x, world_y, world_x, world_y]
+            return
+
+        if modifiers & arcade.key.MOD_SHIFT:
+            self.doc.select(index, add=True)
+        elif index not in self.doc.selection:
+            self.doc.select(index)
+        self._begin_drag(world_x, world_y)
+
+    def _begin_drag(self, world_x, world_y):
+        items = {}
+        for index in self.doc.selection:
+            position = self.doc.position(index)
+            if position is not None:
+                items[index] = position
+        if not items:
+            return
+        self._drag = {
+            "start": (world_x, world_y),
+            "items": items,
+            "snapshot": False,
+        }
+
+    def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
+        self._mouse = (x, y)
+        if self._pan is not None:
+            _x, _y, start_cam_x, start_cam_y = self._pan
+            self.cam_x = start_cam_x - dx / self.cam_zoom
+            self.cam_y = start_cam_y - dy / self.cam_zoom
+            return
+        if self._box is not None:
+            world_x, world_y = self.screen_to_world(x, y)
+            self._box[2], self._box[3] = world_x, world_y
+            return
+        if self._drag is None:
+            return
+
+        world_x, world_y = self.screen_to_world(x, y)
+        delta_x = world_x - self._drag["start"][0]
+        delta_y = world_y - self._drag["start"][1]
+        if not self._drag["snapshot"]:
+            if abs(delta_x) < 1e-9 and abs(delta_y) < 1e-9:
+                return
+            self.doc.begin_edit()
+            self._drag["snapshot"] = True
+        for index, (start_x, start_y) in self._drag["items"].items():
+            self.doc.set_position(
+                index, start_x + delta_x, start_y + delta_y, snapshot=False
+            )
+            self._move_sprite(index, start_x + delta_x, start_y + delta_y)
+
+    def on_mouse_release(self, x, y, button, modifiers):
+        self._pan = None
+        self._drag = None
+        if self._box is not None:
+            x0, y0, x1, y1 = self._box
+            self._box = None
+            if abs(x1 - x0) > 2 or abs(y1 - y0) > 2:
+                found = self.doc.hit_test_box(
+                    min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+                )
+                if modifiers & arcade.key.MOD_SHIFT:
+                    merged = list(self.doc.selection)
+                    for index in found:
+                        if index not in merged:
+                            merged.append(index)
+                    self.doc.selection = merged
+                else:
+                    self.doc.selection = found
+
+    def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        if self._picker is not None:
+            self._picker["index"] = _clamp(
+                self._picker["index"] - int(scroll_y),
+                0, max(0, len(self._picker["items"]) - 1),
+            )
+            self._follow_picker_scroll()
+            return
+        if self._in_hierarchy(x, y):
+            self._hier_scroll = max(0, self._hier_scroll - int(scroll_y))
+            return
+        if not self.in_viewport(x, y):
+            return
+
+        before = self.screen_to_world(x, y)
+        factor = 1.15 ** scroll_y
+        self.cam_zoom = _clamp(self.cam_zoom * factor, MIN_ZOOM, MAX_ZOOM)
+        after = self.screen_to_world(x, y)
+        self.cam_x += before[0] - after[0]
+        self.cam_y += before[1] - after[1]
+
+    def _follow_picker_scroll(self):
+        picker = self._picker
+        rows = picker.get("rows", 10)
+        if picker["index"] < picker["scroll"]:
+            picker["scroll"] = picker["index"]
+        elif picker["index"] >= picker["scroll"] + rows:
+            picker["scroll"] = picker["index"] - rows + 1
+
+    def _picker_press(self, x, y):
+        picker = self._picker
+        for row_bottom, row_top, item_index in picker.get("row_rects", []):
+            if row_bottom <= y <= row_top:
+                picker["index"] = item_index
+                self._open_picker_item()
+                return
+        self._picker = None
+
+    def _in_hierarchy(self, x, y):
+        return x <= HIER_W and STATUS_H <= y <= self.height - TOOLBAR_H
+
+    def _in_inspector(self, x, y):
+        return (
+            x >= self.width - INSP_W
+            and STATUS_H <= y <= self.height - TOOLBAR_H
+        )
+
+    def _hierarchy_press(self, x, y, modifiers):
+        for row_bottom, row_top, index in self._hier_rows:
+            if row_bottom <= y <= row_top:
+                self.doc.select(index, add=bool(modifiers & arcade.key.MOD_SHIFT))
+                return
+
+    def _inspector_press(self, x, y, button):
+        index = self.doc.selection[-1] if self.doc.selection else None
+        if index is None:
+            return
+        for row_bottom, row_top, row in self._insp_rows:
+            if not (row_bottom <= y <= row_top):
+                continue
+            if button == arcade.MOUSE_BUTTON_MIDDLE:
+                if row["path"] is not None and self.doc.has_override(index, row["path"]):
+                    self.doc.clear_field(index, row["path"])
+                    self.set_status("Override сброшен — значение берётся из префаба", ok=True)
+                return
+            if row["apply"] is not None:
+                self._start_edit(index, row)
+            return
+
+    def on_text(self, text):
+        if self._ctrl_down:
+            return
+        text = "".join(ch for ch in text if ch >= " ")
+        if not text:
+            return
+        if self._prompt is not None:
+            self._prompt["buffer"] += text
+            return
+        if self._edit is not None:
+            if self._edit["replace"]:
+                self._edit["buffer"] = text
+                self._edit["replace"] = False
+            else:
+                self._edit["buffer"] += text
+
+    def on_key_press(self, key, modifiers):
+        if key in (arcade.key.LCTRL, arcade.key.RCTRL):
+            self._ctrl_down = True
+            return
+
+        if self._help:
+            self._help = False
+            return
+        if self._prompt is not None:
+            self._prompt_key(key)
+            return
+        if self._picker is not None:
+            self._picker_key(key)
+            return
+        if self._edit is not None:
+            self._edit_key(key)
+            return
+
+        control = bool(modifiers & arcade.key.MOD_CTRL)
+        shift = bool(modifiers & arcade.key.MOD_SHIFT)
+
+        if control:
+            if key == arcade.key.S:
+                if shift:
+                    self.action_save_as()
+                else:
+                    self.action_save()
+            elif key == arcade.key.O:
+                self.action_open()
+            elif key == arcade.key.N:
+                self.action_new()
+            elif key == arcade.key.Z:
+                if shift:
+                    self.action_redo()
+                else:
+                    self.action_undo()
+            elif key == arcade.key.Y:
+                self.action_redo()
+            elif key == arcade.key.D:
+                self.action_duplicate()
+            elif key == arcade.key.A:
+                self.doc.select_all()
+            return
+
+        step = 10.0 if shift else 1.0
+        if key == arcade.key.LEFT:
+            self._nudge(-step, 0)
+        elif key == arcade.key.RIGHT:
+            self._nudge(step, 0)
+        elif key == arcade.key.UP:
+            self._nudge(0, step)
+        elif key == arcade.key.DOWN:
+            self._nudge(0, -step)
+        elif key in (arcade.key.DELETE, arcade.key.BACKSPACE):
+            self.action_delete()
+        elif key in (arcade.key.F1, arcade.key.SLASH):
+            self.action_help()
+        elif key == arcade.key.F:
+            self.fit_view()
+        elif key == arcade.key.L:
+            self._show_labels = not self._show_labels
+        elif key == arcade.key.ESCAPE:
+            self.doc.selection = []
+
+    def on_key_release(self, key, modifiers):
+        if key in (arcade.key.LCTRL, arcade.key.RCTRL):
+            self._ctrl_down = False
+
+    def _edit_key(self, key):
+        if key == arcade.key.ENTER:
+            self._commit_edit()
+        elif key == arcade.key.ESCAPE:
+            self._cancel_edit()
+        elif key == arcade.key.BACKSPACE:
+            self._edit["replace"] = False
+            self._edit["buffer"] = self._edit["buffer"][:-1]
+
+    def _prompt_key(self, key):
+        prompt = self._prompt
+        if key == arcade.key.ESCAPE:
+            self._prompt = None
+            self._force_save = False
+            return
+        if key == arcade.key.BACKSPACE:
+            prompt["buffer"] = prompt["buffer"][:-1]
+            return
+        if key != arcade.key.ENTER:
+            return
+        callback = prompt["on_submit"]
+        buffer = prompt["buffer"]
+        self._prompt = None
+        try:
+            callback(buffer)
+        except Exception as error:
+            self.set_status(str(error), error=True, seconds=8.0)
+
+    def _picker_key(self, key):
+        picker = self._picker
+        if key == arcade.key.ESCAPE:
+            self._picker = None
+            return
+        if key == arcade.key.UP:
+            picker["index"] = max(0, picker["index"] - 1)
+            self._follow_picker_scroll()
+        elif key == arcade.key.DOWN:
+            picker["index"] = min(
+                len(picker["items"]) - 1, picker["index"] + 1
+            )
+            self._follow_picker_scroll()
+        elif key == arcade.key.ENTER:
+            self._open_picker_item()
+
+
+def _run_self_test(window):
+    """Синтетические клики и клавиши: проверка ввода без ручного участия."""
+
+    problems = []
+    document = window.doc
+
+    def check(condition, message):
+        if not condition:
+            problems.append(message)
+
+    movable = [
+        index for index in range(document.object_count())
+        if document.position(index) is not None
+    ]
+    check(bool(movable), "в сцене нет объектов с позицией")
+    if not movable:
+        return problems
+
+    index = movable[-1]
+    start = document.position(index)
+    screen_x, screen_y = window.world_to_screen(*start)
+    check(window.in_viewport(screen_x, screen_y), "объект вне видимой области")
+
+    window.on_mouse_press(
+        screen_x, screen_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        len(document.selection) == 1,
+        f"выбор под курсором: {document.selection}",
+    )
+    if len(document.selection) == 1:
+        index = document.selection[0]
+    start = document.position(index)
+
+    window.on_mouse_drag(
+        screen_x + 40, screen_y + 20, 40, 20,
+        arcade.MOUSE_BUTTON_LEFT, 0,
+    )
+    window.on_mouse_release(
+        screen_x + 40, screen_y + 20, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    moved = document.position(index)
+    expected_x = start[0] + 40 / window.cam_zoom
+    expected_y = start[1] + 20 / window.cam_zoom
+    check(
+        abs(moved[0] - expected_x) < 0.01 and abs(moved[1] - expected_y) < 0.01,
+        f"перетаскивание: {start} -> {moved}",
+    )
+
+    check(document.undo(), "отмена перетаскивания не сработала")
+    check(document.position(index) == start, "после отмены позиция не вернулась")
+
+    document.selection = [index]
+    window.on_key_press(arcade.key.RIGHT, 0)
+    nudged = document.position(index)
+    check(
+        abs(nudged[0] - start[0] - 1.0) < 1e-9,
+        f"стрелка вправо: {start} -> {nudged}",
+    )
+    document.undo()
+
+    # Инспектор: правка поля «Имя» через буфер ввода.
+    rows = window._inspector_fields(index)
+    name_row = next((row for row in rows if row["key"] == "name"), None)
+    if name_row is not None and name_row["apply"] is not None:
+        document.selection = [index]
+        window._start_edit(index, name_row)
+        window.on_text("probe_name")
+        window.on_key_press(arcade.key.ENTER, 0)
+        check(
+            document.identity(index).get("name") == "probe_name",
+            "правка имени в инспекторе",
+        )
+        document.undo()
+
+    return problems
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Визуальный редактор сцен и префабов pyengine"
+    )
+    parser.add_argument(
+        "scene", nargs="?", default=None,
+        help="сцена или префаб (JSON), например access/scenes/scene1.json",
+    )
+    parser.add_argument(
+        "--smoke", action="store_true",
+        help="нарисовать один кадр и закрыть окно (проверка запуска)",
+    )
+    parser.add_argument(
+        "--screenshot", default=None,
+        help="нарисовать один кадр, сохранить PNG и закрыть окно",
+    )
+    parser.add_argument(
+        "--self-test", action="store_true",
+        help="проверить выбор, перетаскивание и инспектор синтетическими событиями",
+    )
+    args = parser.parse_args(argv)
+
+    window = SceneEditor(args.scene)
+    window._screenshot_path = args.screenshot
+    window._exit_after_draw = bool(args.smoke or args.screenshot)
+    window._self_test = args.self_test
+    arcade.run()
+    if args.self_test:
+        problems = window._self_test_result
+        if problems is None:
+            print("editor: self-test не запустился")
+            return 1
+        if problems:
+            for problem in problems:
+                print(f"editor: self-test FAILED: {problem}")
+            return 1
+        print("editor: self-test ok")
+    if args.smoke:
+        print("editor: smoke ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

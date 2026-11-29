@@ -1,0 +1,413 @@
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from editor_model import (
+    OBJECT_TYPES,
+    EditorDocument,
+    make_object,
+    project_relative,
+)
+from prefabs import resolve_prefab
+from scene import validate_object_data
+
+
+class EditorTestCase(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    def write_json(self, name, data):
+        path = Path(self.directory) / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def prefab(self, name="crate.json", position=(0, 0)):
+        return self.write_json(name, {
+            "object_type": "static_object",
+            "visual": {
+                "sprite": "crate.png",
+                "position": list(position),
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+            "transform": {
+                "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]]
+            },
+        })
+
+    def load_scene(self, objects):
+        return EditorDocument.load(self.write_json("scene.json", objects))
+
+
+class EditorDocumentTests(EditorTestCase):
+    def test_load_scene_and_labels(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+            {"object_type": "background_object", "visual": {
+                "sprite": "None", "position": [4, 5], "scale": 1,
+                "rotation": 0, "alpha": 1,
+            }},
+        ])
+
+        self.assertTrue(document.is_scene)
+        self.assertEqual(document.object_count(), 2)
+        self.assertEqual(document.label(0), "wall")
+        self.assertEqual(document.subtitle(0), "Wall")
+        self.assertEqual(document.label(1), "background_object #2")
+        self.assertEqual(document.position(1), (4.0, 5.0))
+
+    def test_move_writes_visual_position(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [1, 2], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        self.assertTrue(document.set_position(0, 10, 20))
+
+        self.assertEqual(document.position(0), (10.0, 20.0))
+        self.assertEqual(document.entry(0)["visual"]["position"], [10, 20])
+        self.assertTrue(document.dirty)
+
+    def test_prefab_instance_override_and_clear(self):
+        prefab_path = self.prefab()
+        document = self.load_scene([
+            {
+                "prefab": prefab_path,
+                "id": {"name": "crate_01", "class": "Crate", "type": "static_object"},
+            },
+        ])
+
+        self.assertEqual(document.position(0), (0.0, 0.0))
+        self.assertFalse(document.has_override(0, "visual.position"))
+
+        document.set_position(0, 7, 8)
+
+        self.assertEqual(document.entry(0)["visual"]["position"], [7, 8])
+        self.assertEqual(document.position(0), (7.0, 8.0))
+        self.assertTrue(document.has_override(0, "visual.position"))
+
+        # Убираем override — возвращается позиция из префаба.
+        self.assertTrue(document.clear_field(0, ("visual", "position")))
+        self.assertNotIn("visual", document.entry(0))
+        self.assertEqual(document.position(0), (0.0, 0.0))
+        self.assertEqual(document.entry(0)["prefab"], prefab_path)
+
+    def test_undo_redo(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        document.set_position(0, 5, 5)
+        document.set_position(0, 9, 9)
+        self.assertEqual(document.position(0), (9.0, 9.0))
+
+        self.assertTrue(document.undo())
+        self.assertEqual(document.position(0), (5.0, 5.0))
+        self.assertTrue(document.undo())
+        self.assertEqual(document.position(0), (0.0, 0.0))
+        self.assertFalse(document.undo())
+
+        self.assertTrue(document.redo())
+        self.assertEqual(document.position(0), (5.0, 5.0))
+
+    def test_delete_and_duplicate(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "a", "class": "A", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+            {
+                "object_type": "static_object",
+                "id": {"name": "b", "class": "B", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [10, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        document.selection = [0]
+        created = document.duplicate()
+
+        self.assertEqual(created, [1])
+        self.assertEqual(document.object_count(), 3)
+        self.assertEqual(document.label(1), "a_copy")
+        self.assertEqual(document.selection, [1])
+
+        removed = document.delete([0, 2])
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(document.object_count(), 1)
+        self.assertEqual(document.label(0), "a_copy")
+
+    def test_duplicate_prefab_instance_overrides_name(self):
+        prefab_path = self.prefab()
+        document = self.load_scene([
+            {
+                "prefab": prefab_path,
+                "id": {"name": "crate", "class": "Crate", "type": "static_object"},
+            },
+        ])
+
+        document.duplicate([0])
+
+        self.assertEqual(document.label(1), "crate_copy")
+        self.assertEqual(document.entry(1)["id"]["name"], "crate_copy")
+        self.assertEqual(document.entry(1)["prefab"], prefab_path)
+
+    def test_add_new_object_is_valid_for_every_type(self):
+        document = EditorDocument.new()
+
+        for object_type in OBJECT_TYPES:
+            index = document.add_new_object(object_type, x=index_offset(object_type), y=0)
+            data = document.view(index)
+            validate_object_data(data)
+            self.assertEqual(data["object_type"], object_type)
+
+        self.assertEqual(document.object_count(), len(OBJECT_TYPES))
+
+    def test_make_object_validates(self):
+        for object_type in OBJECT_TYPES:
+            validate_object_data(make_object(object_type, "probe", "Probe", 1, 2))
+
+    def test_hit_test_prefers_upper_layer(self):
+        def wall(name, layer):
+            return {
+                "object_type": "static_object",
+                "id": {"name": name, "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1, "layer": layer,
+                },
+                "transform": {
+                    "polygon": [[-20, -20], [20, -20], [20, 20], [-20, 20]]
+                },
+            }
+
+        document = self.load_scene([wall("low", 0), wall("high", 5)])
+
+        self.assertEqual(document.hit_test(1, 1), 1)
+        self.assertEqual(document.hit_test(500, 500), None)
+
+    def test_hit_test_box_uses_bounds(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "left", "class": "A", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [-100, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+            {
+                "object_type": "static_object",
+                "id": {"name": "right", "class": "A", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [100, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        self.assertEqual(document.hit_test_box(-120, -20, -80, 20), [0])
+        self.assertEqual(document.hit_test_box(-1000, -1000, 1000, 1000), [0, 1])
+
+    def test_trigger_position_and_geometry(self):
+        document = self.load_scene([
+            {
+                "object_type": "trigger_object",
+                "id": {"name": "zone", "class": "Zone", "type": "trigger_object"},
+                "trigger": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]],
+                    "position": [5, 6],
+                    "activates": {},
+                },
+            },
+        ])
+
+        self.assertEqual(document.position(0), (5.0, 6.0))
+        self.assertEqual(document.bounds(0), (-5.0, -4.0, 15.0, 16.0))
+
+        document.set_position(0, 100, 200)
+
+        self.assertEqual(document.entry(0)["trigger"]["position"], [100, 200])
+
+    def test_create_prefab_extracts_object(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "crate", "class": "Crate", "type": "static_object"},
+                "visual": {
+                    "sprite": "crate.png", "position": [10, 20], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+                "transform": {
+                    "polygon": [[-8, -8], [8, -8], [8, 8], [-8, 8]]
+                },
+            },
+        ])
+        target = Path(self.directory) / "prefabs" / "crate.json"
+
+        relative = document.create_prefab(0, str(target))
+
+        stored = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(stored["visual"]["sprite"], "crate.png")
+        self.assertEqual(document.entry(0)["prefab"], relative)
+        self.assertEqual(document.entry(0)["visual"]["position"], [10, 20])
+        self.assertEqual(
+            document.view(0)["visual"]["position"], [10, 20]
+        )
+
+    def test_create_prefab_rejects_existing_file(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "crate", "class": "Crate", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+        target = self.write_json("busy.json", {})
+
+        with self.assertRaisesRegex(ValueError, "уже существует"):
+            document.create_prefab(0, target)
+
+    def test_unique_name(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "object", "class": "A", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+            {
+                "object_type": "static_object",
+                "id": {"name": "object_2", "class": "A", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        self.assertEqual(document.unique_name("object"), "object_3")
+        self.assertEqual(document.unique_name("other"), "other")
+
+    def test_save_roundtrip_and_dirty(self):
+        scene_path = self.write_json("scene.json", [])
+        document = EditorDocument.load(scene_path)
+        document.add_new_object("static_object", 1, 2)
+
+        self.assertTrue(document.dirty)
+        saved = document.save()
+
+        self.assertEqual(saved, Path(scene_path).resolve())
+        self.assertFalse(document.dirty)
+        reopened = EditorDocument.load(scene_path)
+        self.assertEqual(reopened.object_count(), 1)
+        self.assertEqual(reopened.position(0), (1.0, 2.0))
+
+    def test_save_rejects_invalid_scene_without_force(self):
+        scene_path = self.write_json("scene.json", [
+            {"object_type": "nonsense", "id": {"name": "x", "class": "X"}},
+        ])
+        document = EditorDocument.load(scene_path)
+
+        with self.assertRaisesRegex(ValueError, "не проходит проверку"):
+            document.save()
+
+        document.save(force=True)
+        self.assertFalse(document.dirty)
+
+    def test_validate_reports_missing_prefab(self):
+        document = EditorDocument.load(self.write_json("scene.json", [
+            {"prefab": str(Path(self.directory) / "missing.json")},
+        ]))
+
+        errors = document.validate()
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn("не найден", errors[0])
+
+    def test_prefab_document_rejects_scene_operations(self):
+        document = EditorDocument(
+            None,
+            make_object("dynamic_object", "probe"),
+            kind="prefab",
+        )
+
+        self.assertTrue(document.is_prefab)
+        self.assertEqual(document.object_count(), 1)
+        self.assertEqual(document.label(0), "probe")
+        with self.assertRaises(ValueError):
+            document.delete()
+        with self.assertRaises(ValueError):
+            document.duplicate()
+        with self.assertRaises(ValueError):
+            document.add_new_object("static_object")
+
+    def test_selection_toggle(self):
+        document = self.load_scene([
+            make_object("static_object", "a"),
+            make_object("static_object", "b"),
+        ])
+
+        document.select(0)
+        document.select(1, add=True)
+        self.assertEqual(document.selection, [0, 1])
+
+        document.select(0, add=True)
+        self.assertEqual(document.selection, [1])
+
+        document.select_all()
+        self.assertEqual(document.selection, [0, 1])
+
+        document.select(99)
+        self.assertEqual(document.selection, [])
+
+    def test_resolve_prefab_view_matches_engine(self):
+        prefab_path = self.prefab()
+        instance = {
+            "prefab": prefab_path,
+            "id": {"name": "crate", "class": "Crate", "type": "static_object"},
+            "visual": {"position": [3, 4]},
+        }
+        document = EditorDocument.load(self.write_json("scene.json", [instance]))
+
+        self.assertEqual(document.view(0), resolve_prefab(instance))
+
+
+def index_offset(object_type):
+    return float(OBJECT_TYPES.index(object_type) * 10)
