@@ -39,7 +39,7 @@ OBJECT_TYPE_RULES = {
         "required": frozenset({"id", "scripting"}),
     },
     "trigger_object": {
-        "allowed": frozenset({"id", "trigger"}),
+        "allowed": frozenset({"id", "scripting", "trigger"}),
         "required": frozenset({"id", "trigger"}),
     },
 }

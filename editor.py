@@ -102,6 +102,7 @@ CONSTRUCTOR_FIELD_LABELS = {
     "y": "Y",
     "layer": "Слой",
     "sprite": "Спрайт",
+    "scripts": "Скрипты",
 }
 
 CONSTRUCTOR_W = 620
@@ -831,6 +832,29 @@ class SceneEditor(arcade.Window):
                 lambda text: self._set_number(index, ("trigger", "scale"), text),
                 ("trigger", "scale"),
             )
+            activates = trigger.get("activates")
+            if not isinstance(activates, dict):
+                activates = {}
+            for field_name, label in (
+                ("class", "Класс"),
+                ("name", "Имя"),
+                ("type", "Тип"),
+                ("layer", "Слой"),
+            ):
+                values = activates.get(field_name) or ()
+                if field_name == "layer":
+                    text = ", ".join(_fmt(value) for value in values)
+                else:
+                    text = ", ".join(str(value) for value in values)
+                add(
+                    f"filter_{field_name}",
+                    f"Активируется: {label}",
+                    text,
+                    lambda value, field=field_name: self._set_trigger_filter(
+                        index, field, value
+                    ),
+                    ("trigger", "activates", field_name),
+                )
 
         scripting = view.get("scripting")
         if isinstance(scripting, dict):
@@ -1291,6 +1315,7 @@ class SceneEditor(arcade.Window):
                 "y": _fmt(center_y),
                 "layer": "0",
                 "sprite": "None",
+                "scripts": "",
             },
             "focus": "name",
             "replace": True,
@@ -1557,6 +1582,10 @@ class SceneEditor(arcade.Window):
 
     def _set_number(self, index, path, text):
         self.doc.set_field(index, path, float(text))
+
+    def _set_trigger_filter(self, index, field_name, text):
+        values = [part.strip() for part in text.split(",") if part.strip()]
+        self.doc.set_trigger_filter(index, field_name, values)
 
     def _start_edit(self, index, row):
         self._edit = {
@@ -2026,6 +2055,7 @@ def _run_self_test(window):
                 "class": "SelfTestZone",
                 "x": "12",
                 "y": "34",
+                "scripts": "access/scripts/self_test_zone.py",
             })
             window._constructor_submit()
             check(
@@ -2045,6 +2075,11 @@ def _run_self_test(window):
                 check(
                     document.identity(added).get("name") == zone_name,
                     "конструктор: имя не применилось",
+                )
+                check(
+                    document.view(added).get("scripting", {}).get("scripts")
+                    == ["access/scripts/self_test_zone.py"],
+                    "конструктор: скрипты триггера не применились",
                 )
                 document.undo()
                 check(

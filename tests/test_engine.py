@@ -1097,7 +1097,7 @@ class ValidationTests(unittest.TestCase):
                 },
             })
 
-    def test_trigger_object_cannot_have_visual_or_scripting(self):
+    def test_trigger_object_cannot_have_visual(self):
         with self.assertRaises(ValueError):
             validate_object_data({
                 "object_type": "trigger_object",
@@ -1113,6 +1113,19 @@ class ValidationTests(unittest.TestCase):
                     "polygon": [[-1, -1], [1, -1], [1, 1], [-1, 1]],
                 },
             })
+
+    def test_trigger_object_allows_scripting(self):
+        validate_object_data({
+            "object_type": "trigger_object",
+            "id": {"name": "arena", "class": "Zone"},
+            "trigger": {
+                "polygon": [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+                "activates": {"class": ["Player"]},
+            },
+            "scripting": {
+                "scripts": ["access/scripts/zone.py"],
+            },
+        })
 
     def test_stress_motion_scene_is_valid(self):
         scene_path = (
@@ -4413,6 +4426,52 @@ class ScripterRunnerSceneTests(unittest.TestCase):
         runner.proccess_status_info = [0]
         runner.core_time = types.SimpleNamespace(get=lambda: 0.0)
         return runner
+
+    def test_trigger_events_reach_trigger_and_target_scripts(self):
+        runner = self.make_runner()
+        received = []
+
+        class FakeScript:
+            def __init__(self, render_id):
+                self.GameObject = types.SimpleNamespace(
+                    _render_id=render_id
+                )
+
+            def dispatch_trigger_event(self, data):
+                received.append((self.GameObject._render_id, data["type"]))
+
+        runner._scripts = {
+            "trigger": (FakeScript(10), 0, "zone.py"),
+            "target": (FakeScript(20), 0, "player.py"),
+            "other": (FakeScript(30), 0, "other.py"),
+        }
+        event = {
+            "type": "enter",
+            "trigger": {"render_id": 10},
+            "object": {"render_id": 20},
+        }
+
+        runner._scripter_runner__dispatch_trigger_events([event])
+
+        self.assertEqual(received, [(10, "enter"), (20, "enter")])
+
+    def test_trigger_events_without_render_ids_are_ignored(self):
+        runner = self.make_runner()
+        received = []
+
+        class FakeScript:
+            GameObject = types.SimpleNamespace(_render_id=10)
+
+            def dispatch_trigger_event(self, data):
+                received.append(data)
+
+        runner._scripts = {"trigger": (FakeScript(), 0, "zone.py")}
+
+        runner._scripter_runner__dispatch_trigger_events([
+            {"type": "enter", "trigger": {}, "object": {}},
+        ])
+
+        self.assertEqual(received, [])
 
     def test_shutdown_all_acks_scene_token(self):
         runner = self.make_runner()

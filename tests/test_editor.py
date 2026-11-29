@@ -207,7 +207,7 @@ class EditorDocumentTests(EditorTestCase):
             "background_object": {"visual"},
             "camera": {"id", "visual"},
             "manager": {"id", "scripting"},
-            "trigger_object": {"id", "trigger"},
+            "trigger_object": {"id", "scripting", "trigger"},
         }
 
         for object_type in OBJECT_TYPES:
@@ -257,7 +257,7 @@ class EditorDocumentTests(EditorTestCase):
         )
         self.assertEqual(
             OBJECT_FORM_FIELDS["trigger_object"],
-            ("name", "class", "x", "y"),
+            ("name", "class", "x", "y", "scripts"),
         )
 
     def test_make_object_from_form_ignores_hidden_fields(self):
@@ -288,7 +288,7 @@ class EditorDocumentTests(EditorTestCase):
         self.assertEqual(background["visual"]["layer"], 3.0)
         self.assertEqual(background["visual"]["sprite"], "None")
 
-        # У триггера видны X/Y, но слой и спрайт скрыты.
+        # У триггера видны X/Y и скрипты, но слой и спрайт скрыты.
         trigger = make_object_from_form("trigger_object", {
             "name": "zone",
             "class": "Zone",
@@ -296,10 +296,17 @@ class EditorDocumentTests(EditorTestCase):
             "y": "34",
             "layer": "not-a-number",
             "sprite": "sprites/zone.png",
+            "scripts": "access/scripts/zone.py, access/scripts/score.py",
         })
         validate_object_data(trigger)
-        self.assertEqual(set(trigger), {"object_type", "id", "trigger"})
+        self.assertEqual(
+            set(trigger), {"object_type", "id", "scripting", "trigger"}
+        )
         self.assertEqual(trigger["trigger"]["position"], [12.0, 34.0])
+        self.assertEqual(
+            trigger["scripting"]["scripts"],
+            ["access/scripts/zone.py", "access/scripts/score.py"],
+        )
 
     def test_make_object_from_form_applies_visible_fields(self):
         data = make_object_from_form("static_object", {
@@ -393,6 +400,57 @@ class EditorDocumentTests(EditorTestCase):
         document.set_position(0, 100, 200)
 
         self.assertEqual(document.entry(0)["trigger"]["position"], [100, 200])
+
+    def test_trigger_filter_set_and_clear(self):
+        document = self.load_scene([
+            {
+                "object_type": "trigger_object",
+                "id": {"name": "zone", "class": "Zone", "type": "trigger_object"},
+                "trigger": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]],
+                    "activates": {"class": ["Player"]},
+                },
+                "scripting": {"scripts": ["access/scripts/zone.py"]},
+            },
+        ])
+
+        self.assertEqual(document.trigger_filters(0), {"class": ["Player"]})
+
+        document.set_trigger_filter(0, "name", ["runner", "hero"])
+        document.set_trigger_filter(0, "layer", ["1", "2"])
+
+        filters = document.trigger_filters(0)
+        self.assertEqual(filters["class"], ["Player"])
+        self.assertEqual(filters["name"], ["runner", "hero"])
+        self.assertEqual(filters["layer"], [1.0, 2.0])
+        validate_object_data(document.view(0))
+
+        self.assertTrue(document.set_trigger_filter(0, "class", []))
+        self.assertNotIn("class", document.trigger_filters(0))
+        self.assertNotIn(
+            "class", document.entry(0)["trigger"]["activates"]
+        )
+
+        with self.assertRaisesRegex(ValueError, "фильтра"):
+            document.set_trigger_filter(0, "team", ["red"])
+
+    def test_trigger_filter_clears_last_key(self):
+        document = self.load_scene([
+            {
+                "object_type": "trigger_object",
+                "id": {"name": "zone", "class": "Zone", "type": "trigger_object"},
+                "trigger": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]],
+                    "activates": {"class": ["Player"]},
+                },
+            },
+        ])
+
+        self.assertTrue(document.set_trigger_filter(0, "class", ""))
+
+        self.assertEqual(document.trigger_filters(0), {})
+        self.assertNotIn("activates", document.entry(0)["trigger"])
+        validate_object_data(document.view(0))
 
     def test_create_prefab_extracts_object(self):
         document = self.load_scene([

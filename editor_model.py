@@ -21,7 +21,7 @@ from collision import polygon_bounds, transform_polygon
 from config import PROJECT_DIR, resolve_project_path
 from prefabs import PREFAB_FIELD, resolve_prefab
 from scene import OBJECT_TYPE_RULES, validate_object_data
-from triggers import convex_polygon_contains_point
+from triggers import TRIGGER_FILTER_FIELDS, convex_polygon_contains_point
 
 MAX_UNDO = 200
 DEFAULT_HALF_SIZE = 16.0
@@ -45,7 +45,7 @@ OBJECT_FORM_FIELDS = {
     "background_object": ("x", "y", "layer", "sprite"),
     "camera": ("name", "class", "x", "y", "layer", "sprite"),
     "manager": ("name", "class"),
-    "trigger_object": ("name", "class", "x", "y"),
+    "trigger_object": ("name", "class", "x", "y", "scripts"),
 }
 
 _DEFAULT_POLYGON = [
@@ -82,6 +82,21 @@ def default_visual(
     }
 
 
+def _script_paths(scripts) -> list[str]:
+    """Приводит значение поля «Скрипты» к списку непустых путей."""
+
+    if scripts is None:
+        return []
+    if isinstance(scripts, str):
+        scripts = scripts.split(",")
+    result = []
+    for script in scripts:
+        text = str(script).strip()
+        if text:
+            result.append(text)
+    return result
+
+
 def make_object(
     object_type: str,
     name: str,
@@ -91,11 +106,14 @@ def make_object(
     *,
     layer: float = 0.0,
     sprite: str = "None",
+    scripts=None,
 ) -> dict:
     """Собирает валидный объект выбранного типа для добавления в сцену.
 
     ``layer`` и ``sprite`` применяются только к типам с ``visual``; для
-    менеджера и триггера они игнорируются.
+    менеджера и триггера они игнорируются.  ``scripts`` задаёт скрипты
+    менеджера или триггер-зоны: у триггера они получают события входа и
+    выхода объекта из зоны.
     """
 
     if object_type not in OBJECT_TYPES:
@@ -103,6 +121,7 @@ def make_object(
 
     class_name = class_name or name
     identity = {"name": name, "class": class_name, "type": object_type}
+    scripts = _script_paths(scripts)
 
     if object_type == "trigger_object":
         return {
@@ -115,13 +134,14 @@ def make_object(
                 "scale": 1,
                 "activates": {},
             },
+            "scripting": {"scripts": scripts},
         }
 
     if object_type == "manager":
         return {
             "object_type": object_type,
             "id": identity,
-            "scripting": {"scripts": []},
+            "scripting": {"scripts": scripts},
         }
 
     if object_type == "background_object":
@@ -175,6 +195,9 @@ def make_object_from_form(object_type: str, values: dict) -> dict:
     sprite = "None"
     if "sprite" in fields:
         sprite = str(values.get("sprite", "")).strip() or "None"
+    scripts = (
+        _script_paths(values.get("scripts", "")) if "scripts" in fields else []
+    )
 
     return make_object(
         object_type,
@@ -184,6 +207,7 @@ def make_object_from_form(object_type: str, values: dict) -> dict:
         y,
         layer=layer,
         sprite=sprite,
+        scripts=scripts,
     )
 
 
@@ -403,6 +427,55 @@ class EditorDocument:
                 _delete_path(entry, parent_path)
             else:
                 break
+
+    def trigger_filters(self, index: int) -> dict:
+        """Возвращает копию фильтра ``activates`` триггер-зоны."""
+
+        trigger = self.view(index).get("trigger")
+        if not isinstance(trigger, dict):
+            return {}
+        activates = trigger.get("activates")
+        if not isinstance(activates, dict):
+            return {}
+        return copy.deepcopy(activates)
+
+    def set_trigger_filter(self, index: int, field_name: str, values) -> bool:
+        """Пишет один фильтр ``activates`` или удаляет его пустым значением.
+
+        ``validate_trigger`` не принимает пустые списки, поэтому очистка
+        фильтра убирает ключ целиком, а не записывает ``[]``.
+        """
+
+        if field_name not in TRIGGER_FILTER_FIELDS:
+            raise ValueError(
+                f"Неизвестное поле фильтра триггера: {field_name!r}"
+            )
+        if values is None:
+            values = ()
+        if isinstance(values, str):
+            values = values.split(",")
+
+        normalized = []
+        for value in values:
+            if field_name == "layer":
+                normalized.append(_form_number(value, "Слой"))
+                continue
+            text = str(value).strip()
+            if text:
+                normalized.append(text)
+
+        path = ("trigger", "activates", field_name)
+        if normalized:
+            return self.set_field(index, path, normalized)
+
+        entry = self.entry(index)
+        if _get_path(entry, path) is None:
+            return False
+        self.begin_edit()
+        _delete_path(entry, path)
+        self._prune(entry, path)
+        self._touch(index=index)
+        return True
 
     def has_override(self, index: int, path) -> bool:
         entry = self.entry(index)

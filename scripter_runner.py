@@ -588,8 +588,8 @@ class scripter_runner:
     def __request_trigger_evaluation(self, tick):
         """Просит Stream пересчитать триггеры после тика.
 
-        События вернутся командой ``trigger_events`` и будут разосланы только
-        скриптам объекта, который пересёк зону.
+        События вернутся командой ``trigger_events`` и будут разосланы
+        скриптам триггер-зоны и скриптам объекта, который пересёк зону.
         """
 
         stream = getattr(self, "main_in_stream", None)
@@ -679,16 +679,21 @@ class scripter_runner:
         for data in events:
             if not isinstance(data, dict):
                 continue
-            target = data.get("object") or {}
-            try:
-                render_id = int(target.get("render_id") or 0)
-            except (TypeError, ValueError):
-                continue
-            if not render_id:
+            render_ids = set()
+            for part in (data.get("trigger"), data.get("object")):
+                if not isinstance(part, dict):
+                    continue
+                try:
+                    render_id = int(part.get("render_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if render_id:
+                    render_ids.add(render_id)
+            if not render_ids:
                 continue
             for instance, _complexity, _path in scripts:
                 game_object = getattr(instance, "GameObject", None)
-                if getattr(game_object, "_render_id", 0) != render_id:
+                if getattr(game_object, "_render_id", 0) not in render_ids:
                     continue
                 dispatch = getattr(instance, "dispatch_trigger_event", None)
                 if dispatch is None:
