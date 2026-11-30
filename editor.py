@@ -75,7 +75,7 @@ SHORTCUTS = [
     ("Shift + ЛКМ", "добавить объект к выделению"),
     ("ЛКМ по пустому месту", "рамка выделения"),
     ("СКМ / ПКМ", "захват и перетаскивание камеры"),
-    ("Колесо", "масштаб, в списках — прокрутка"),
+    ("Колесо", "масштаб (не при захвате камеры), в списках — прокрутка"),
     ("F", "показать всю сцену"),
     ("Стрелки", "сдвинуть на 1, Shift — на 10"),
     ("Delete", "удалить выделенные объекты"),
@@ -2221,6 +2221,10 @@ class SceneEditor(arcade.Window):
                     self.doc.selection = found
 
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        if self._pan is not None:
+            # Пока камера «схвачена» СКМ/ПКМ, колесо не должно менять
+            # масштаб: иначе точка захвата уезжает под курсором.
+            return
         if self._asset_picker is not None:
             state = self._asset_picker
             rows = max(1, int(state.get("rows", 10)))
@@ -2859,6 +2863,14 @@ def _run_self_test(window):
     )
     window.on_mouse_drag(
         pan_x + 50, pan_y + 25, 30, 15, arcade.MOUSE_BUTTON_MIDDLE, 0
+    )
+    zoom_before = window.cam_zoom
+    cam_before_wheel = (window.cam_x, window.cam_y)
+    window.on_mouse_scroll(pan_x + 50, pan_y + 25, 0, 2)
+    check(
+        window.cam_zoom == zoom_before
+        and (window.cam_x, window.cam_y) == cam_before_wheel,
+        "колесо во время захвата камеры изменило вид",
     )
     window.on_mouse_release(
         pan_x + 50, pan_y + 25, arcade.MOUSE_BUTTON_MIDDLE, 0
