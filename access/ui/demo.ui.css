@@ -1,0 +1,60 @@
+ui {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  background-color: #14161d;
+}
+
+.panel {
+  width: 380px;
+  flex-direction: column;
+  padding: 20px;
+  gap: 12px;
+  background-color: #1e2230;
+  border-width: 1px;
+  border-color: #343a4d;
+  border-radius: 12px;
+}
+
+.title {
+  font-size: 22px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.value {
+  font-size: 24px;
+  font-weight: bold;
+  color: #7fd1ff;
+}
+
+.muted {
+  color: #9aa3b8;
+}
+
+input {
+  font-size: 15px;
+  color: #eef0f8;
+}
+
+button {
+  font-size: 15px;
+}
+
+button.primary {
+  background-color: #2f6feb;
+  border-color: #5b8ff0;
+  color: #ffffff;
+}
+
+button.danger {
+  background-color: #5a2430;
+  border-color: #8a3547;
+  color: #ffd7de;
+}

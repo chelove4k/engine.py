@@ -11,6 +11,7 @@
 | [SCRIPTING_API.md](../SCRIPTING_API.md) | Полный API скриптов: жизненный цикл, ввод, камера, коллизии |
 | [COMPONENTS.md](../COMPONENTS.md) | Компоненты, события мыши и клавиатуры, слои отрисовки |
 | [NETWORK_ARCHITECTURE.md](../NETWORK_ARCHITECTURE.md) | Server authority, протокол, предсказание, интерполяция |
+| [UI_SUBSET.md](UI_SUBSET.md) | Строгий UI-subset: теги, CSS, layout, события, протокол расширения |
 | [CODE_GUIDE.md](CODE_GUIDE.md) | Карта исходников: за что отвечает каждый модуль и как идут потоки выполнения |
 | [tests/STRESS_TEST.md](../tests/STRESS_TEST.md) | Сценарии и параметры стресс-теста |
 | [history/refactor-plan.md](history/refactor-plan.md) | Архив: план упрощения и оптимизации движка |
@@ -22,6 +23,7 @@
 docs/
 ├── README.md          этот файл
 ├── CODE_GUIDE.md      карта исходников
+├── UI_SUBSET.md       контракт UI-subset
 ├── history/           исторические планы и решения
 │   └── refactor-plan.md
 └── reports/           сырые отчёты прогонов

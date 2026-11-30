@@ -3169,6 +3169,14 @@ def main(argv=None):
     parser.add_argument("--scene", default=None,
                         help="файл сцены (по умолчанию PYENGINE_SCENE)")
     parser.add_argument(
+        "--ui", default=None,
+        help="запустить UI-документ *.ui.html без сцены и симуляции",
+    )
+    parser.add_argument(
+        "--ui-size", default="960x640",
+        help="размер окна для --ui в формате 960x640",
+    )
+    parser.add_argument(
         "--debug", action="store_true",
         help="свободная камера, мини-консоль и увеличенное окно",
     )
@@ -3216,6 +3224,18 @@ def main(argv=None):
         help="PEM-ключ сертификата host-сервера",
     )
     args = parser.parse_args(argv)
+
+    # UI-режим не поднимает симуляцию, сеть и Manager: это отдельное окно
+    # нативного UI.  Ошибки схемы печатаются до создания окна.
+    if args.ui:
+        from ui_runtime import run_ui
+
+        return run_ui(
+            args.ui,
+            args.ui_size,
+            screenshot=args.screenshot,
+            smoke=args.smoke,
+        )
 
     # TLS проверяем до создания Manager и процессов, чтобы опечатка в пути
     # не оставляла после себя висящие shared memory и воркеры.

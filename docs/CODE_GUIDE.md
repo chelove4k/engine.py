@@ -164,10 +164,65 @@ Arcade Window + Stream (после WELCOME)
 - `_start_host_server()` — запуск `server_main.py` подпроцессом для `--mode host`.
 - `main()` — разбор аргументов и сборка процессов для `solo` / `join` / `host`;
   `--debug` включает встроенную консоль и свободную камеру, `--no-console`
-  отключает внешний консольный поток.
+  отключает внешний консольный поток, а `--ui`/`--ui-size` запускают отдельное
+  окно UI-subset и завершают работу до создания `Manager`, сцены и сети.
 
 **Ключевая деталь:** клиентский `Stream` создаётся **после** `WELCOME`, чтобы
 не запустить чужие `replicate`-скрипты и знать свой `owner_render_id`.
+
+### `ui_subset.py` — строгая схема и layout UI-subset
+
+**Зачем:** разобрать авторский HTML/CSS-подобный документ и получить дерево
+элементов с вычисленными стилями и координатами, не завися от Arcade.
+
+**Что внутри:**
+
+- `UI_SUBSET_VERSION = 1` — версия контракта; `TAGS`, `CONTAINER_TAGS`,
+  `TEXT_TAGS`, `VOID_TAGS`, `TAG_ATTRS` — полная схема тегов и атрибутов.
+- `UISubsetError` — единая ошибка с файлом, строкой и колонкой.
+- Парсер разметки: один корневой `<ui>`, обязательные закрывающие теги,
+  самозакрывающиеся `input`/`img`, комментарии, проверка вложенности и текста.
+- Парсер CSS: только простые селекторы (тег, `.class`, `#id`, составные,
+  списки), специфичность как в CSS, без комбинаторов, псевдоклассов и
+  at-правил.
+- `PROPERTY_PARSERS`, `TAG_DEFAULTS`, `ComputedStyle` — допустимые свойства,
+  значения, единицы и умолчания по тегам.
+- `_Layout` — однострочный flex (`row`/`column`), `gap`, `flex-grow`,
+  `justify-content`, `align-items`/`align-self`, padding/margin,
+  `box-sizing: border-box`; без wrap, shrink, scroll и absolute.
+- `load_document()` — чтение `.ui.html`, автоматического `.ui.css` и проверка
+  `img`/`controller`; `layout_document()` пересчитывает геометрию.
+
+**Важно:** модуль не импортирует Arcade. Измерение текста передаётся снаружи,
+поэтому парсер, CSS и layout проверяются обычными unit-тестами.
+
+### `ui_runtime.py` — нативная отрисовка и Python-контроллеры
+
+**Зачем:** показать `UIDocument` примитивами Arcade и связать его с Python
+вместо JavaScript.
+
+**Что внутри:**
+
+- `UIViewport` — раскладка, отрисовка, hit-test, фокус и ввод. Методы
+  `handle_mouse_press`/`handle_mouse_release`/`handle_mouse_motion`/
+  `handle_mouse_scroll`/`handle_text`/`handle_key_press`/`handle_key_release`
+  возвращают `bool`: `True` — событие потреблено UI.
+- `UIView` — базовый класс контроллера: `on_mount`, `on_update`, `on_click`,
+  `on_change`, `on_submit`, `on_focus`, `on_blur`; API `view` — `find`,
+  `element`, `set_text`, `set_value`, `set_hidden`, `focus`, `blur`,
+  `request_close`.
+- Загрузка контроллера по явному `<ui controller="module:Class">`; файл
+  `<module>.py` обязан лежать рядом с разметкой, класс — наследоваться от
+  `UIView`.
+- Нативная отрисовка: скруглённые прямоугольники и рамки, текст, поле ввода
+  с кареткой и placeholder, изображения; `opacity` умножается вниз по дереву.
+- `UIDemoWindow` и `run_ui()` — отдельное окно для `python render.py --ui ...`,
+  включая `--smoke` и `--screenshot`; `Esc` без фокуса закрывает окно.
+- `fallback_measure_text()` — детерминированное измерение без активного окна,
+  чтобы `UIViewport` можно было тестировать headless.
+
+**Ключевая деталь:** runtime получает события первым и возвращает `bool`;
+автоматического монтирования UI в `Game` в v1 нет — это отдельное окно.
 
 ### `stream.py` — реестр объектов и диспетчер команд
 
@@ -796,6 +851,19 @@ CRC32 сцены и скриптов. При входе клиент и серв
 синусу и реагирует на `tilt_trigger`. В `scene1.json` помечен как
 `replicate`.
 
+### `access/ui/`
+
+Демо UI-subset:
+
+- `demo.ui.html` — разметка панели счётчика: `div`, `span`, `button`,
+  `input`, `img`;
+- `demo.ui.css` — стили демо, автоматически подхватываются рядом с разметкой;
+- `demo.py` — контроллер `CounterView`: кнопки, поле ввода, `on_mount`,
+  `on_click`, `on_change`, `on_submit`.
+
+Запуск: `python render.py --ui access/ui/demo.ui.html`. Полный контракт —
+[docs/UI_SUBSET.md](UI_SUBSET.md).
+
 ---
 
 ## Тесты
@@ -841,6 +909,15 @@ CRC32 сцены и скриптов. При входе клиент и серв
 вынос объекта в префаб, проверка префаба без `id`, сохранение и
 round-trip JSON.
 
+### `tests/test_ui_subset.py`
+
+53 теста и 21 subtest UI-subset: разметка и ошибки вложенности, `id`/`class`,
+`controller`, CSS-селекторы и специфичность, свойства/единицы/цвета,
+умолчания тегов, flex-layout и проценты, `display: none`, изображения,
+`maxlength`, загрузка документа и контроллера, события `UIViewport`
+(`click`, `change`, `submit`, `focus`/`blur`, Tab), API `set_text`/
+`set_value`/`set_hidden`. Тесты не создают окно Arcade.
+
 ### `tests/stress_test.py`
 
 Отдельный раннер (не `unittest`): сценарии `cache`, `contention`,
@@ -873,6 +950,9 @@ round-trip JSON.
 | Починить «дёргание» удалённых объектов | `render.py` (`_position_from_history`, `_interpolate_sprite_positions`), `net/config.py` |
 | Понять предсказание и коррекции | `net/reconcile.py`, `render.py` (`_apply_net_corrections`) |
 | Добавить серверную команду | `server_main.py` (`ServerConsole`) |
+| Изменить тег, атрибут или CSS-свойство UI | `ui_subset.py`, `ui_runtime.py`, `docs/UI_SUBSET.md` |
+| Поменять окно/запуск UI | `render.py` (`--ui`), `ui_runtime.py` (`run_ui`, `UIDemoWindow`) |
+| Понять раскладку UI | `ui_subset.py` (`_Layout`), `ui_runtime.py` (`UIViewport.layout`) |
 
 ---
 
@@ -893,6 +973,10 @@ render.py ───────► pyengine.py ───────► memory_l
 server_main.py ───► net/server.py ───► net/engine_world.py
        │                  │
        └──► stream.py     └──► net/transport.py
+
+render.py ───► ui_runtime.py ───► ui_subset.py
+    (--ui)          │
+                    └──► pyengine-контроллер пользователя (UIView)
 
 config.py и scene.py — общие листья: их импортируют почти все модули.
 ```

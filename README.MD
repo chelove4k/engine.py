@@ -58,6 +58,9 @@
   а сцена ссылается на них путём и переопределяет нужные поля.
 - **Визуальный редактор.** `editor.py` открывает сцены и префабы, двигает
   объекты мышью, правит поля и сохраняет JSON, не теряя ссылки на префабы.
+- **Нативный UI.** Интерфейс описывается строгим HTML/CSS-подобным subset:
+  рендер идёт примитивами Arcade, логика — Python-контроллером, без WebView и
+  JavaScript. Неизвестная конструкция — ошибка с файлом, строкой и колонкой.
 - **Триггер-зоны.** `trigger_object` задаёт выпуклый полигон, фильтр
   `activates` и необязательные скрипты; сервер присылает
   `on_trigger_enter`/`on_trigger_exit` скриптам самой зоны и объекта, который
@@ -135,6 +138,26 @@ python render.py --debug --scene access/scenes/scene1.json
 `PgUp`/`PgDn`, `Home`/`End` тоже работают с журналом.
 Команды `scene`, `clear` и `stats` выполняются процессом `Stream`, поэтому
 сцена переключается без перезапуска окна.
+
+### Интерфейс (UI subset)
+
+```powershell
+python render.py --ui access/ui/demo.ui.html
+python render.py --ui access/ui/demo.ui.html --ui-size 1280x800
+```
+
+`--ui` открывает отдельное окно и не запускает сцену, симуляцию, сеть и
+`multiprocessing.Manager`; `--scene` в этом режиме игнорируется. Документ
+состоит из `*.ui.html`, необязательного `*.ui.css` (подхватывается
+автоматически) и Python-контроллера `<module>.py`, если в разметке есть
+`button` или `input`.
+
+Это не HTML и не CSS, а собственный жёсткий subset: теги `ui`, `div`, `span`,
+`label`, `button`, `input`, `img`; простые селекторы без комбинаторов и
+псевдоклассов; однострочный flex. Неизвестный тег, атрибут, свойство или
+значение — ошибка `UISubsetError` с файлом, строкой и колонкой, а не молчаливое
+игнорирование. Полный контракт и протокол расширения —
+[docs/UI_SUBSET.md](docs/UI_SUBSET.md).
 
 ### Мультиплеер
 
@@ -534,6 +557,8 @@ engine.py/
 ├── caches.py              общие кэши VisualCache / IdCache
 ├── memory_lib.py          разделяемая память и низкоуровневые структуры
 ├── console.py             консольные команды движка
+├── ui_subset.py           строгая схема, парсер и layout UI-subset
+├── ui_runtime.py          нативная отрисовка UI, ввод и Python-контроллеры
 ├── server_main.py         headless-сервер (dedicated)
 ├── client_main.py         тонкая обёртка клиента над render.main
 ├── net/                   протокол, транспорт, сервер, клиент, предсказание
@@ -542,6 +567,7 @@ engine.py/
 │   ├── prefabs/           JSON-шаблоны объектов (crate.json)
 │   ├── scripts/           игровые скрипты (camera, test, net_player)
 │   ├── components/        переиспользуемые компоненты (rotate_on_click)
+│   ├── ui/                демо UI-subset: разметка, стили, контроллер
 │   └── resources/         текстуры и прочие ресурсы
 ├── tests/                 unit-тесты и стресс-тест
 └── docs/                  архитектура, история, отчёты прогонов
@@ -556,6 +582,7 @@ engine.py/
 | [SCRIPTING_API.md](SCRIPTING_API.md) | Полный API скриптов: жизненный цикл, ввод, камера, сеть, звук, коллизии |
 | [COMPONENTS.md](COMPONENTS.md) | Компоненты, события мыши и клавиатуры, слои отрисовки |
 | [NETWORK_ARCHITECTURE.md](NETWORK_ARCHITECTURE.md) | Server authority, протокол, предсказание, интерполяция |
+| [docs/UI_SUBSET.md](docs/UI_SUBSET.md) | Строгий UI-subset: теги, CSS, layout, события, протокол расширения |
 | [docs/CODE_GUIDE.md](docs/CODE_GUIDE.md) | Карта исходников: каждый модуль и потоки выполнения |
 | [tests/STRESS_TEST.md](tests/STRESS_TEST.md) | Сценарии и параметры стресс-теста |
 | [docs/README.md](docs/README.md) | Карта всей документации |
@@ -570,9 +597,9 @@ engine.py/
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-Полный набор, включая модель редактора (`tests/test_editor.py`) и состояние
-мини-консоли (`tests/test_debug_tools.py`). Отдельные модули можно запускать
-по имени:
+Полный набор, включая модель редактора (`tests/test_editor.py`), состояние
+мини-консоли (`tests/test_debug_tools.py`) и UI-subset
+(`tests/test_ui_subset.py`). Отдельные модули можно запускать по имени:
 
 Стресс-тест запускается отдельно и не входит в обычный `unittest`-набор:
 
