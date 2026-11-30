@@ -996,7 +996,7 @@ class SceneEditor(arcade.Window):
                 path=("visual", "sprite"),
                 on_pick=lambda value=sprite: self._open_sprite_gallery(
                     value,
-                    lambda chosen: self.doc.set_field(
+                    lambda chosen: self._apply_field(
                         index, ("visual", "sprite"), chosen
                     ),
                 ),
@@ -1055,7 +1055,7 @@ class SceneEditor(arcade.Window):
                 path=("scripting", "scripts"),
                 on_pick=lambda current=scripts: self._open_scripts_picker(
                     current,
-                    lambda values: self.doc.set_field(
+                    lambda values: self._apply_field(
                         index, ("scripting", "scripts"), values
                     ),
                 ),
@@ -2222,10 +2222,24 @@ class SceneEditor(arcade.Window):
         except Exception as error:
             self.set_status(f"Не удалось изменить: {error}", error=True)
             return
-        self._dirty_indices.add(edit["index"])
-        position = self.doc.position(edit["index"])
+        self._after_field_change(edit["index"])
+
+    def _after_field_change(self, index):
+        """Пересобрать отображение объекта после правки без поля ввода.
+
+        Галерея спрайтов, выбор скриптов и компонентов пишут документ напрямую,
+        поэтому обычный путь через ``_commit_edit`` их не видит: без пометки
+        объект остался бы с прежним спрайтом или плейсхолдером.
+        """
+
+        self._dirty_indices.add(index)
+        position = self.doc.position(index)
         if position is not None:
-            self._move_sprite(edit["index"], *position)
+            self._move_sprite(index, *position)
+
+    def _apply_field(self, index, path, value):
+        self.doc.set_field(index, path, value)
+        self._after_field_change(index)
 
     def _cancel_edit(self):
         self._edit = None
@@ -2541,6 +2555,7 @@ class SceneEditor(arcade.Window):
 
         def apply(names):
             self.doc.set_components(index, names)
+            self._after_field_change(index)
 
         self._asset_picker = {
             "title": "Компоненты",
@@ -2962,6 +2977,7 @@ class SceneEditor(arcade.Window):
             if button == arcade.MOUSE_BUTTON_MIDDLE:
                 if row["path"] is not None and self.doc.has_override(index, row["path"]):
                     self.doc.clear_field(index, row["path"])
+                    self._after_field_change(index)
                     self.set_status("Override сброшен — значение берётся из префаба", ok=True)
                 return
             if row.get("on_pick") is not None:
@@ -3488,6 +3504,50 @@ def _run_self_test(window):
             check(
                 any(row["key"] == "parent" for row in fields),
                 "в инспекторе нет поля «Родитель»",
+            )
+            document.undo()
+
+        # Назначение спрайта объекту без спрайта сразу меняет отображение:
+        # плейсхолдер убирается, спрайт появляется без перезапуска.
+        blank = [
+            index for index in range(document.object_count())
+            if isinstance(document.view(index).get("visual"), dict)
+            and _is_no_sprite(document.view(index)["visual"].get("sprite"))
+        ]
+        images = scan_access_assets()["images"]
+        if blank and images:
+            target = blank[0]
+            check(
+                target in window._placeholder_by_index,
+                "объект без спрайта должен рисоваться плейсхолдером",
+            )
+            sprite_row = next(
+                (
+                    row for row in window._inspector_fields(target)
+                    if row["key"] == "sprite"
+                ),
+                None,
+            )
+            check(sprite_row is not None, "в инспекторе нет поля «Спрайт»")
+            if sprite_row is not None:
+                sprite_row["on_pick"]()
+                check(
+                    window._gallery is not None,
+                    "галерея спрайта не открылась из инспектора",
+                )
+                window._gallery_pick(images[0])
+            check(
+                target in window._dirty_indices,
+                "выбор спрайта не пометил объект для обновления",
+            )
+            window._sync()
+            check(
+                target in window._sprite_by_index,
+                "назначенный спрайт не появился на экране",
+            )
+            check(
+                target not in window._placeholder_by_index,
+                "после назначения спрайта остался плейсхолдер",
             )
             document.undo()
 
