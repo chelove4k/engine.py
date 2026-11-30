@@ -33,8 +33,11 @@ from editor_model import (
     PANEL_INSPECTOR,
     EditorDocument,
     PanelLayout,
+    component_defaults,
     filter_assets,
+    format_component_value,
     make_object_from_form,
+    parse_component_value,
     project_relative,
     scan_access_assets,
 )
@@ -91,6 +94,7 @@ SHORTCUTS = [
     ("L", "подписи выделения"),
     ("Клик по полю инспектора", "правка, Enter — применить"),
     ("Средний клик по полю", "сбросить override префаба"),
+    ("Строка параметра компонента", "форма параметров; СКМ — умолчание"),
     ("Строка «Объекты»", "перетащить на другую — сделать дочерней"),
     ("Край панели", "перетащить, чтобы изменить ширину"),
     ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
@@ -215,6 +219,7 @@ class SceneEditor(arcade.Window):
         self._asset_picker = None
         self._gallery = None
         self._constructor = None
+        self._component_form = None
         self._help = False
         self._ctrl_down = False
         self._force_save = False
@@ -365,6 +370,7 @@ class SceneEditor(arcade.Window):
         self._dirty_indices.clear()
         self._hier_scroll = 0
         self._edit = None
+        self._component_form = None
         self._drag = None
         self._box = None
         self._rebuild_view_objects()
@@ -532,6 +538,8 @@ class SceneEditor(arcade.Window):
             self._draw_prompt()
         if self._constructor is not None:
             self._draw_constructor()
+        if self._component_form is not None:
+            self._draw_component_form()
         if self._asset_picker is not None:
             self._draw_asset_picker()
         if self._gallery is not None:
@@ -1077,6 +1085,22 @@ class SceneEditor(arcade.Window):
                 index, current
             ),
         )
+        for component_name in components:
+            values = self.doc.component_values(index, component_name)
+            for property_name, value in values.items():
+                add(
+                    f"component:{component_name}:{property_name}",
+                    f"{component_name}.{property_name}",
+                    format_component_value(value),
+                    on_pick=lambda name=component_name: (
+                        self._open_component_form(index, name)
+                    ),
+                )
+                rows[-1]["explicit"] = self.doc.has_component_property(
+                    index, component_name, property_name
+                )
+                rows[-1]["component"] = component_name
+                rows[-1]["property"] = property_name
 
         prefab = self.doc.prefab_path(index)
         if prefab:
@@ -1142,7 +1166,7 @@ class SceneEditor(arcade.Window):
             )
 
             label_x = left + 14
-            override = (
+            override = row.get("explicit", False) or (
                 row["path"] is not None
                 and self.doc.has_override(index, row["path"])
             )
@@ -1402,6 +1426,138 @@ class SceneEditor(arcade.Window):
         self.text(
             "Tab — следующее поле · Enter — создать · Esc — отмена",
             left + 22, bottom + 24, COL_DIM, 11,
+        )
+
+    def _draw_component_form(self):
+        self._modal_background()
+        state = self._component_form
+        if state is None:
+            return
+
+        width = min(560, self.width - 60)
+        row_height = 34
+        fields = state["fields"]
+        available = max(1, int((self.height - 260) // row_height))
+        visible = max(1, min(len(fields), available))
+        state["visible"] = visible
+        height = min(self.height - 80, 196 + visible * row_height)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        top = bottom + height
+
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
+        arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
+
+        self.text(
+            f"Параметры {state['name']}", left + 22, top - 24,
+            COL_TEXT, 15, bold=True,
+        )
+        self.text(
+            "Значения по умолчанию не пишутся в JSON · Tab — следующее поле",
+            left + 22, top - 50, COL_MUTED, 11,
+        )
+
+        maximum = max(0, len(fields) - visible)
+        state["scroll"] = _clamp(state.get("scroll", 0), 0, maximum)
+        state["field_rects"] = []
+        field_top = top - 82
+        for row in range(visible):
+            field_index = row + state["scroll"]
+            if field_index >= len(fields):
+                break
+            key = fields[field_index]
+            row_bottom = field_top - (row + 1) * row_height
+            focused = state.get("focus") == key
+            hover = (
+                left + 16 <= self._mouse[0] <= left + width - 16
+                and row_bottom <= self._mouse[1] <= row_bottom + row_height
+            )
+            if focused:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT if row % 2 else COL_PANEL
+            arcade.draw_lbwh_rectangle_filled(
+                left + 16, row_bottom + 1, width - 32, row_height - 2, fill
+            )
+            if key in state.get("explicit", ()):
+                arcade.draw_circle_filled(
+                    left + 8, row_bottom + row_height / 2, 2.5, COL_ACCENT
+                )
+            self.text(
+                key, left + 26, row_bottom + row_height / 2, COL_MUTED, 11,
+                anchor_y="center",
+            )
+            value = str(state["buffers"].get(key, ""))
+            if focused:
+                value += "▏"
+            self.text(
+                self._truncate(value, width - 240, 12),
+                left + width - 26, row_bottom + row_height / 2,
+                COL_TEXT, 12, anchor_x="right", anchor_y="center",
+            )
+            state["field_rects"].append(
+                (
+                    (
+                        left + 16, row_bottom,
+                        left + width - 16, row_bottom + row_height,
+                    ),
+                    key,
+                )
+            )
+
+        if state.get("error"):
+            self.text(
+                self._truncate(state["error"], width - 44, 11),
+                left + 22, bottom + 96, COL_ERROR, 11,
+            )
+
+        footer_y = bottom + 50
+        button_height = 34
+        reset_width = 170
+        cancel_width = 100
+        save_width = 130
+        save_x = left + width - 22 - save_width
+        cancel_x = save_x - 10 - cancel_width
+        reset_x = left + 22
+        state["button_rects"] = []
+        for button_x, button_w, label, action, primary in (
+            (reset_x, reset_width, "По умолчанию", self._component_form_reset, False),
+            (cancel_x, cancel_width, "Отмена", self._component_form_cancel, False),
+            (save_x, save_width, "Сохранить", self._component_form_submit, True),
+        ):
+            hover = (
+                button_x <= self._mouse[0] <= button_x + button_w
+                and footer_y <= self._mouse[1] <= footer_y + button_height
+            )
+            if primary:
+                fill = (4, 180, 214) if hover else (0, 160, 195)
+                color = (255, 255, 255)
+            else:
+                fill = COL_PANEL_HOVER if hover else COL_PANEL_ALT
+                color = COL_TEXT
+            arcade.draw_lbwh_rectangle_filled(
+                button_x, footer_y, button_w, button_height, fill
+            )
+            self.text(
+                label, button_x + button_w / 2,
+                footer_y + button_height / 2,
+                color, 12, anchor_x="center", anchor_y="center",
+            )
+            state["button_rects"].append(
+                (
+                    (
+                        button_x, footer_y,
+                        button_x + button_w, footer_y + button_height,
+                    ),
+                    action,
+                )
+            )
+
+        self.text(
+            "Enter — сохранить · Esc — отмена · СКМ по полю — по умолчанию",
+            left + 22, bottom + 24, COL_DIM, 10,
         )
 
     def _draw_picker(self):
@@ -1924,6 +2080,167 @@ class SceneEditor(arcade.Window):
             state["replace"] = True
             state["error"] = ""
 
+    def _open_component_form(self, index, name):
+        values = self.doc.component_values(index, name)
+        if not values:
+            self.set_status(
+                f"У компонента {name} нет параметров в теле класса",
+                error=True,
+            )
+            return
+        base = self.doc.component_base_values(index, name)
+        self._edit = None
+        self._component_form = {
+            "index": index,
+            "name": name,
+            "fields": list(values),
+            "buffers": {
+                property_name: format_component_value(value)
+                for property_name, value in values.items()
+            },
+            "current": dict(values),
+            "defaults": base,
+            "default_text": {
+                property_name: format_component_value(value)
+                for property_name, value in base.items()
+            },
+            "explicit": {
+                property_name for property_name in values
+                if self.doc.has_component_property(
+                    index, name, property_name
+                )
+            },
+            "focus": next(iter(values), None),
+            "replace": True,
+            "error": "",
+            "field_rects": [],
+            "button_rects": [],
+            "scroll": 0,
+            "visible": 0,
+        }
+
+    def _component_form_cancel(self):
+        self._component_form = None
+
+    def _component_form_reset(self):
+        state = self._component_form
+        if state is None:
+            return
+        for property_name in state["fields"]:
+            if property_name in state["default_text"]:
+                state["buffers"][property_name] = state["default_text"][
+                    property_name
+                ]
+        state["error"] = ""
+
+    def _component_form_submit(self):
+        state = self._component_form
+        if state is None:
+            return
+        values = {}
+        try:
+            for property_name in state["fields"]:
+                if property_name in state["defaults"]:
+                    default = state["defaults"][property_name]
+                else:
+                    default = state["current"].get(property_name)
+                values[property_name] = parse_component_value(
+                    state["buffers"].get(property_name, ""), default
+                )
+        except (TypeError, ValueError) as error:
+            state["error"] = str(error)
+            return
+        index = state["index"]
+        name = state["name"]
+        try:
+            self.doc.set_component_properties(
+                index, name, values, state["defaults"]
+            )
+        except ValueError as error:
+            state["error"] = str(error)
+            return
+        self._component_form = None
+        self._after_field_change(index)
+        self.set_status(f"Параметры {name} сохранены", ok=True)
+
+    def _component_form_text(self, text):
+        state = self._component_form
+        if state is None:
+            return
+        key = state.get("focus")
+        if key is None:
+            return
+        if state["replace"]:
+            state["buffers"][key] = text
+            state["replace"] = False
+        else:
+            state["buffers"][key] = state["buffers"].get(key, "") + text
+        state["error"] = ""
+
+    def _component_form_key(self, key, modifiers):
+        state = self._component_form
+        if state is None:
+            return
+        if key == arcade.key.ESCAPE:
+            self._component_form_cancel()
+            return
+        if key == arcade.key.ENTER:
+            self._component_form_submit()
+            return
+        if key == arcade.key.BACKSPACE:
+            state["replace"] = False
+            focus = state.get("focus")
+            if focus is not None:
+                state["buffers"][focus] = state["buffers"].get(focus, "")[:-1]
+                state["error"] = ""
+            return
+        if key in (arcade.key.TAB, arcade.key.UP, arcade.key.DOWN):
+            fields = state["fields"]
+            if not fields:
+                return
+            focus = state.get("focus")
+            position = fields.index(focus) if focus in fields else 0
+            backward = key == arcade.key.UP or (
+                key == arcade.key.TAB
+                and modifiers & arcade.key.MOD_SHIFT
+            )
+            position += -1 if backward else 1
+            state["focus"] = fields[position % len(fields)]
+            state["replace"] = True
+            state["error"] = ""
+
+    def _component_form_press(self, x, y, button):
+        state = self._component_form
+        if state is None:
+            return
+        for left, bottom, right, top, action in state.get("button_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                action()
+                return
+        for (left, bottom, right, top), key in state.get("field_rects", ()):
+            if left <= x <= right and bottom <= y <= top:
+                if button == arcade.MOUSE_BUTTON_MIDDLE:
+                    if key in state["default_text"]:
+                        state["buffers"][key] = state["default_text"][key]
+                        state["error"] = ""
+                    return
+                if button != arcade.MOUSE_BUTTON_LEFT:
+                    return
+                state["focus"] = key
+                state["replace"] = True
+                state["error"] = ""
+                return
+
+    def _component_form_scroll(self, scroll_y):
+        state = self._component_form
+        if state is None:
+            return
+        visible = max(1, int(state.get("visible", 1)))
+        maximum = max(0, len(state["fields"]) - visible)
+        state["scroll"] = _clamp(
+            state.get("scroll", 0) - int(scroll_y), 0, maximum
+        )
+
     def _constructor_press(self, x, y, button):
         state = self._constructor
         if state is None or button != arcade.MOUSE_BUTTON_LEFT:
@@ -2289,6 +2606,9 @@ class SceneEditor(arcade.Window):
             return
         if self._prompt is not None:
             return
+        if self._component_form is not None:
+            self._component_form_press(x, y, button)
+            return
         if self._asset_picker is not None:
             self._asset_picker_press(x, y)
             return
@@ -2440,6 +2760,9 @@ class SceneEditor(arcade.Window):
             # Пока камера «схвачена» СКМ/ПКМ, колесо не должно менять
             # масштаб: иначе точка захвата уезжает под курсором.
             return
+        if self._component_form is not None:
+            self._component_form_scroll(scroll_y)
+            return
         if self._asset_picker is not None:
             state = self._asset_picker
             rows = max(1, int(state.get("rows", 10)))
@@ -2554,8 +2877,18 @@ class SceneEditor(arcade.Window):
             })
 
         def apply(names):
-            self.doc.set_components(index, names)
+            added = [
+                str(name).strip() for name in names
+                if str(name).strip() and str(name).strip() not in current
+            ]
+            changed = self.doc.set_components(index, names)
             self._after_field_change(index)
+            if not changed:
+                return
+            for name in added:
+                if component_defaults(name):
+                    self._open_component_form(index, name)
+                    break
 
         self._asset_picker = {
             "title": "Компоненты",
@@ -2975,6 +3308,16 @@ class SceneEditor(arcade.Window):
             if not (row_bottom <= y <= row_top):
                 continue
             if button == arcade.MOUSE_BUTTON_MIDDLE:
+                if row.get("component") and row.get("property"):
+                    if self.doc.clear_component_property(
+                        index, row["component"], row["property"]
+                    ):
+                        self._after_field_change(index)
+                        self.set_status(
+                            "Параметр сброшен — значение по умолчанию",
+                            ok=True,
+                        )
+                    return
                 if row["path"] is not None and self.doc.has_override(index, row["path"]):
                     self.doc.clear_field(index, row["path"])
                     self._after_field_change(index)
@@ -2992,6 +3335,9 @@ class SceneEditor(arcade.Window):
             return
         text = "".join(ch for ch in text if ch >= " ")
         if not text:
+            return
+        if self._component_form is not None:
+            self._component_form_text(text)
             return
         if self._asset_picker is not None:
             state = self._asset_picker
@@ -3023,6 +3369,9 @@ class SceneEditor(arcade.Window):
 
         if self._help:
             self._help = False
+            return
+        if self._component_form is not None:
+            self._component_form_key(key, modifiers)
             return
         if self._prompt is not None:
             self._prompt_key(key)
@@ -3550,6 +3899,92 @@ def _run_self_test(window):
                 "после назначения спрайта остался плейсхолдер",
             )
             document.undo()
+
+        # Параметры компонента: строки в инспекторе открывают форму, а
+        # значения по умолчанию не попадают в JSON.
+        if component_defaults("rotate_on_click") and document.object_count():
+            target = next(
+                (
+                    index for index in range(document.object_count())
+                    if "rotate_on_click" in document.component_names(index)
+                ),
+                None,
+            )
+            added_component = target is None
+            if added_component:
+                target = 0
+                window._open_components_picker(
+                    target, document.component_names(target)
+                )
+                if window._asset_picker is not None:
+                    window._asset_picker["selected"].append("rotate_on_click")
+                    window._asset_picker_apply()
+                check(
+                    window._component_form is not None,
+                    "после добавления компонента форма параметров не открылась",
+                )
+
+            rows = window._inspector_fields(target)
+            check(
+                any(
+                    row.get("component") == "rotate_on_click"
+                    and row.get("property") == "degrees"
+                    for row in rows
+                ),
+                "в инспекторе нет параметра компонента degrees",
+            )
+            if window._component_form is None:
+                window._open_component_form(target, "rotate_on_click")
+            form = window._component_form
+            check(form is not None, "форма параметров компонента не открылась")
+            if form is not None:
+                window._draw_component_form()
+                check(
+                    bool(form["field_rects"]),
+                    "поля формы параметров не отрисовались",
+                )
+                had_degrees = document.has_component_property(
+                    target, "rotate_on_click", "degrees"
+                )
+                form["focus"] = "degrees"
+                form["replace"] = True
+                window.on_text("45")
+                window.on_key_press(arcade.key.ENTER, 0)
+                check(
+                    window._component_form is None,
+                    "форма параметров не закрылась",
+                )
+                check(
+                    not document.has_component_property(
+                        target, "rotate_on_click", "degrees"
+                    ),
+                    "значение по умолчанию записалось в JSON",
+                )
+                if had_degrees:
+                    document.undo()
+
+                value_before = document.component_values(
+                    target, "rotate_on_click"
+                ).get("degrees")
+                had_before = document.has_component_property(
+                    target, "rotate_on_click", "degrees"
+                )
+                window._open_component_form(target, "rotate_on_click")
+                form = window._component_form
+                if form is not None:
+                    form["focus"] = "degrees"
+                    form["replace"] = True
+                    window.on_text("90")
+                    window.on_key_press(arcade.key.ENTER, 0)
+                stored = document.entry(target).get("rotate_on_click")
+                check(
+                    isinstance(stored, dict) and stored.get("degrees") == 90,
+                    "явное значение параметра не записалось",
+                )
+                if value_before != 90 or not had_before:
+                    document.undo()
+                if added_component:
+                    document.undo()
 
     return problems
 

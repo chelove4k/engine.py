@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import math
@@ -23,7 +24,9 @@ from prefabs import PREFAB_FIELD, resolve_prefab
 from scene import (
     ENGINE_FIELDS,
     OBJECT_TYPE_RULES,
+    RESERVED_COMPONENT_PROPERTIES,
     custom_component_names,
+    resolve_component_path,
     validate_object_data,
     validate_scene_hierarchy,
 )
@@ -117,6 +120,206 @@ def scan_access_assets(root=None) -> dict:
         "components": sorted_paths(components),
         "images": sorted_paths(images),
     }
+
+
+# Значения по умолчанию читаются из тела класса компонента, а не исполнением
+# пользовательского кода.  Кэш привязан к mtime и размеру файла, поэтому
+# правка компонента подхватывается без перезапуска редактора.
+_COMPONENT_DEFAULTS_CACHE: dict[tuple, dict] = {}
+_NO_DEFAULT = object()
+
+
+def _is_component_literal(value) -> bool:
+    """Проверяет, что значение можно записать в JSON без потерь."""
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, list):
+        return all(_is_component_literal(item) for item in value)
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str) and _is_component_literal(item)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _component_class_node(tree, name):
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    for node in classes:
+        if node.name == name:
+            return node
+    for node in classes:
+        for base in node.bases:
+            base_name = (
+                base.id if isinstance(base, ast.Name)
+                else base.attr if isinstance(base, ast.Attribute)
+                else ""
+            )
+            if base_name == "Component":
+                return node
+    return classes[0] if classes else None
+
+
+def component_defaults_from_path(path) -> dict:
+    """Возвращает простые литеральные атрибуты класса компонента.
+
+    Поддерживаются только присваивания вида ``degrees = 45`` в теле класса.
+    Вызовы, свойства, методы и имена с подчёркиванием пропускаются: редактор
+    не должен исполнять пользовательский файл, чтобы узнать параметры.
+    """
+
+    path = Path(path)
+    try:
+        stat = path.stat()
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}
+    cached = _COMPONENT_DEFAULTS_CACHE.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {}
+
+    node = _component_class_node(tree, path.stem)
+    defaults: dict = {}
+    if node is not None:
+        for statement in node.body:
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+                value_node = statement.value
+            elif (
+                isinstance(statement, ast.AnnAssign)
+                and statement.value is not None
+            ):
+                targets = [statement.target]
+                value_node = statement.value
+            else:
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                property_name = target.id
+                if (
+                    property_name.startswith("_")
+                    or property_name in RESERVED_COMPONENT_PROPERTIES
+                ):
+                    continue
+                try:
+                    value = ast.literal_eval(value_node)
+                except (ValueError, SyntaxError, TypeError):
+                    continue
+                if _is_component_literal(value):
+                    defaults[property_name] = value
+
+    _COMPONENT_DEFAULTS_CACHE[key] = defaults
+    return copy.deepcopy(defaults)
+
+
+def component_defaults(name: str) -> dict:
+    """Значения параметров компонента из его файла в ``access/components``."""
+
+    path = resolve_component_path(name)
+    if path is None:
+        return {}
+    return component_defaults_from_path(path)
+
+
+def format_component_value(value) -> str:
+    """Текст значения параметра для поля ввода."""
+
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _parse_json_literal(text: str):
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            value = ast.literal_eval(text)
+        except (ValueError, SyntaxError) as error:
+            raise ValueError(f"Ожидается JSON-значение: {text!r}") from error
+    if not _is_component_literal(value):
+        raise ValueError(f"Недопустимое значение параметра: {text!r}")
+    return value
+
+
+def _parse_bool(text: str) -> bool:
+    lowered = text.casefold()
+    if lowered in ("true", "1", "да", "yes", "on", "вкл"):
+        return True
+    if lowered in ("false", "0", "нет", "no", "off", "выкл"):
+        return False
+    raise ValueError(f"Ожидается true или false: {text!r}")
+
+
+def _parse_loose_value(text: str):
+    lowered = text.casefold()
+    if lowered in ("", "none", "null", "ничего"):
+        return None
+    if lowered in ("true", "да", "yes", "on", "вкл"):
+        return True
+    if lowered in ("false", "нет", "no", "off", "выкл"):
+        return False
+    try:
+        return int(text, 10)
+    except ValueError:
+        pass
+    try:
+        return float(text.replace(",", "."))
+    except ValueError:
+        pass
+    if text[:1] in ("[", "{", '"', "'"):
+        return _parse_json_literal(text)
+    return text
+
+
+def parse_component_value(text, default=_NO_DEFAULT):
+    """Преобразует текст поля в значение того же типа, что и по умолчанию."""
+
+    text = str(text).strip()
+    if isinstance(default, bool):
+        return _parse_bool(text)
+    if isinstance(default, int):
+        try:
+            return int(text, 10)
+        except ValueError:
+            pass
+        try:
+            number = float(text.replace(",", "."))
+        except ValueError:
+            pass
+        else:
+            if number.is_integer():
+                return int(number)
+        raise ValueError(f"Ожидается целое число: {text!r}")
+    if isinstance(default, float):
+        try:
+            return float(text.replace(",", "."))
+        except ValueError as error:
+            raise ValueError(f"Ожидается число: {text!r}") from error
+    if isinstance(default, str):
+        return text
+    if isinstance(default, (list, dict)):
+        value = _parse_json_literal(text)
+        if not isinstance(value, type(default)):
+            raise ValueError(
+                f"Ожидается {'список' if isinstance(default, list) else 'объект'}: "
+                f"{text!r}"
+            )
+        return value
+    return _parse_loose_value(text)
 
 
 def filter_assets(paths, query) -> list:
@@ -590,6 +793,89 @@ class EditorDocument:
                 self._prune(entry, (name,))
         for name in added:
             _set_path(entry, (name,), {})
+        self._touch(index=index)
+        return True
+
+    def component_names(self, index: int) -> list[str]:
+        return [
+            name for name in custom_component_names(self.view(index))
+            if name != PREFAB_FIELD
+        ]
+
+    def component_base_values(self, index: int, name: str) -> dict:
+        """Значения компонента до overrides экземпляра: класс и префаб."""
+
+        values = component_defaults(name)
+        entry = self.entry(index)
+        if PREFAB_FIELD in entry:
+            try:
+                base_view = resolve_prefab({
+                    PREFAB_FIELD: copy.deepcopy(entry[PREFAB_FIELD]),
+                })
+            except Exception:
+                base_view = {}
+            stored = base_view.get(name)
+            if isinstance(stored, dict):
+                for property_name, value in stored.items():
+                    values[property_name] = copy.deepcopy(value)
+        return values
+
+    def component_values(self, index: int, name: str) -> dict:
+        """Действующие значения параметров: по умолчанию плюс записанные."""
+
+        values = component_defaults(name)
+        stored = self.view(index).get(name)
+        if isinstance(stored, dict):
+            for property_name, value in stored.items():
+                values[property_name] = copy.deepcopy(value)
+        return values
+
+    def has_component_property(
+        self, index: int, name: str, property_name: str
+    ) -> bool:
+        """Есть ли параметр явно в записи объекта, а не только в префабе."""
+
+        stored = self.entry(index).get(name)
+        return isinstance(stored, dict) and property_name in stored
+
+    def set_component_properties(
+        self, index: int, name: str, values, defaults=None
+    ) -> bool:
+        """Пишет параметры компонента, не сохраняя значения по умолчанию.
+
+        ``defaults`` — значения, которые уже приходят из класса или префаба.
+        Совпавшее с ними значение удаляется из явных свойств: компонент снова
+        берёт значение по умолчанию, а JSON не разрастается лишними ключами.
+        """
+
+        defaults = defaults or {}
+        entry = self.entry(index)
+        current = entry.get(name)
+        explicit = dict(current) if isinstance(current, dict) else {}
+        updated = dict(explicit)
+        for property_name, value in values.items():
+            if property_name in defaults and value == defaults[property_name]:
+                updated.pop(property_name, None)
+            else:
+                updated[property_name] = copy.deepcopy(value)
+        if updated == explicit and (name in entry or not updated):
+            return False
+        self.begin_edit()
+        entry[name] = updated
+        self._touch(index=index)
+        return True
+
+    def clear_component_property(
+        self, index: int, name: str, property_name: str
+    ) -> bool:
+        """Убирает явно записанный параметр, не трогая сам компонент."""
+
+        entry = self.entry(index)
+        current = entry.get(name)
+        if not isinstance(current, dict) or property_name not in current:
+            return False
+        self.begin_edit()
+        del current[property_name]
         self._touch(index=index)
         return True
 

@@ -15,9 +15,13 @@ from editor_model import (
     PANEL_RIGHT,
     PanelLayout,
     EditorDocument,
+    component_defaults,
+    component_defaults_from_path,
     filter_assets,
+    format_component_value,
     make_object,
     make_object_from_form,
+    parse_component_value,
     project_relative,
     scan_access_assets,
 )
@@ -324,6 +328,152 @@ class EditorDocumentTests(EditorTestCase):
             document.set_components(0, ["bad-name"])
         with self.assertRaises(ValueError):
             document.set_components(0, ["visual"])
+
+    def test_component_defaults_read_literal_class_attributes(self):
+        path = Path(self.directory) / "probe.py"
+        path.write_text(
+            "\n".join([
+                "from pyengine import Component",
+                "",
+                "class probe(Component):",
+                "    degrees = 45",
+                "    title = 'probe'",
+                "    enabled = True",
+                "    ratio = 0.5",
+                "    items = [1, 2]",
+                "    settings = {'a': 1}",
+                "    nothing = None",
+                "    _private = 3",
+                "    GameObject = 4",
+                "    computed = len(items)",
+                "",
+                "    def method(self):",
+                "        return 1",
+            ]),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            component_defaults_from_path(path),
+            {
+                "degrees": 45,
+                "title": "probe",
+                "enabled": True,
+                "ratio": 0.5,
+                "items": [1, 2],
+                "settings": {"a": 1},
+                "nothing": None,
+            },
+        )
+        self.assertEqual(
+            component_defaults("rotate_on_click"), {"degrees": 45}
+        )
+
+    def test_component_properties_write_only_non_default_values(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+                "rotate_on_click": {"degrees": 90},
+            },
+        ])
+        defaults = component_defaults("rotate_on_click")
+        self.assertEqual(
+            document.component_values(0, "rotate_on_click"),
+            {"degrees": 90},
+        )
+        self.assertTrue(
+            document.has_component_property(0, "rotate_on_click", "degrees")
+        )
+
+        self.assertTrue(document.set_component_properties(
+            0, "rotate_on_click", {"degrees": 45}, defaults
+        ))
+        self.assertFalse(
+            document.has_component_property(0, "rotate_on_click", "degrees")
+        )
+        self.assertEqual(document.entry(0)["rotate_on_click"], {})
+        self.assertEqual(
+            document.component_values(0, "rotate_on_click"),
+            {"degrees": 45},
+        )
+
+        self.assertTrue(document.undo())
+        self.assertEqual(document.entry(0)["rotate_on_click"], {"degrees": 90})
+
+        self.assertFalse(document.set_component_properties(
+            0, "rotate_on_click", {"degrees": 90}, defaults
+        ))
+        self.assertTrue(document.set_component_properties(
+            0, "rotate_on_click", {"degrees": 180}, defaults
+        ))
+        self.assertEqual(
+            document.entry(0)["rotate_on_click"], {"degrees": 180}
+        )
+        self.assertTrue(
+            document.clear_component_property(0, "rotate_on_click", "degrees")
+        )
+        self.assertEqual(document.entry(0)["rotate_on_click"], {})
+
+    def test_component_values_respect_prefab_defaults(self):
+        prefab_path = self.write_json("spinner.json", {
+            "object_type": "static_object",
+            "visual": {
+                "sprite": "None", "position": [0, 0], "scale": 1,
+                "rotation": 0, "alpha": 1,
+            },
+            "rotate_on_click": {"degrees": 90},
+        })
+        document = self.load_scene([
+            {"prefab": prefab_path},
+        ])
+        defaults = component_defaults("rotate_on_click")
+        base = document.component_base_values(0, "rotate_on_click")
+        self.assertEqual(base["degrees"], 90)
+        self.assertEqual(
+            document.component_values(0, "rotate_on_click")["degrees"], 90
+        )
+
+        # Значение по умолчанию класса отличается от значения префаба,
+        # поэтому оно должно быть записано явно.
+        self.assertTrue(document.set_component_properties(
+            0, "rotate_on_click", {"degrees": 45}, base
+        ))
+        self.assertEqual(
+            document.entry(0)["rotate_on_click"], {"degrees": 45}
+        )
+        # Совпадение с префабом убирает override экземпляра.
+        self.assertTrue(document.set_component_properties(
+            0, "rotate_on_click", {"degrees": 90}, base
+        ))
+        self.assertEqual(document.entry(0)["rotate_on_click"], {})
+
+    def test_component_value_format_and_parse(self):
+        cases = [
+            (True, "true"),
+            (False, "false"),
+            (45, "45"),
+            (1.5, "1.5"),
+            ("text", "text"),
+            (None, "None"),
+            ([1, 2], "[1, 2]"),
+            ({"a": 1}, '{"a": 1}'),
+        ]
+        for value, text in cases:
+            self.assertEqual(format_component_value(value), text)
+            self.assertEqual(parse_component_value(text, value), value)
+
+        self.assertTrue(parse_component_value("да", False))
+        self.assertFalse(parse_component_value("нет", True))
+        self.assertTrue(parse_component_value("1", False))
+        self.assertEqual(parse_component_value("2,5", 0.0), 2.5)
+        with self.assertRaises(ValueError):
+            parse_component_value("maybe", True)
+        with self.assertRaises(ValueError):
+            parse_component_value("abc", 0)
 
     def test_object_form_fields_cover_every_type(self):
         self.assertEqual(set(OBJECT_FORM_FIELDS), set(OBJECT_TYPES))
