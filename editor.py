@@ -74,7 +74,7 @@ SHORTCUTS = [
     ("ЛКМ", "выбрать объект и перетащить"),
     ("Shift + ЛКМ", "добавить объект к выделению"),
     ("ЛКМ по пустому месту", "рамка выделения"),
-    ("СКМ / ПКМ", "панорама"),
+    ("СКМ / ПКМ", "захват и перетаскивание камеры"),
     ("Колесо", "масштаб, в списках — прокрутка"),
     ("F", "показать всю сцену"),
     ("Стрелки", "сдвинуть на 1, Shift — на 10"),
@@ -2173,9 +2173,12 @@ class SceneEditor(arcade.Window):
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
         self._mouse = (x, y)
         if self._pan is not None:
-            _x, _y, start_cam_x, start_cam_y = self._pan
-            self.cam_x = start_cam_x - dx / self.cam_zoom
-            self.cam_y = start_cam_y - dy / self.cam_zoom
+            # ``dx``/``dy`` — смещение с прошлого события, а не с момента
+            # захвата.  Если считать камеру от них, она будет дёргаться назад
+            # на каждом кадре.  Берём полное смещение курсора от точки нажатия.
+            start_x, start_y, start_cam_x, start_cam_y = self._pan
+            self.cam_x = start_cam_x - (x - start_x) / self.cam_zoom
+            self.cam_y = start_cam_y - (y - start_y) / self.cam_zoom
             return
         if self._box is not None:
             world_x, world_y = self.screen_to_world(x, y)
@@ -2842,6 +2845,32 @@ def _run_self_test(window):
 
     check(document.undo(), "отмена перетаскивания не сработала")
     check(document.position(index) == start, "после отмены позиция не вернулась")
+
+    # Панорама СКМ: камера должна следовать за полным смещением курсора от
+    # точки захвата.  Раньше здесь бралась дельта последнего события, и вид
+    # дёргался назад вместо плавного движения.
+    view_left, view_bottom, view_right, view_top = window.viewport_rect()
+    pan_x = (view_left + view_right) / 2
+    pan_y = (view_bottom + view_top) / 2
+    start_cam = (window.cam_x, window.cam_y)
+    window.on_mouse_press(pan_x, pan_y, arcade.MOUSE_BUTTON_MIDDLE, 0)
+    window.on_mouse_drag(
+        pan_x + 20, pan_y + 10, 20, 10, arcade.MOUSE_BUTTON_MIDDLE, 0
+    )
+    window.on_mouse_drag(
+        pan_x + 50, pan_y + 25, 30, 15, arcade.MOUSE_BUTTON_MIDDLE, 0
+    )
+    window.on_mouse_release(
+        pan_x + 50, pan_y + 25, arcade.MOUSE_BUTTON_MIDDLE, 0
+    )
+    expected_cam_x = start_cam[0] - 50 / window.cam_zoom
+    expected_cam_y = start_cam[1] - 25 / window.cam_zoom
+    check(
+        abs(window.cam_x - expected_cam_x) < 1e-6
+        and abs(window.cam_y - expected_cam_y) < 1e-6,
+        f"панорама: {start_cam} -> {(window.cam_x, window.cam_y)}",
+    )
+    window.cam_x, window.cam_y = start_cam
 
     document.selection = [index]
     window.on_key_press(arcade.key.RIGHT, 0)
