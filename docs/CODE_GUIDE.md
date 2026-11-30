@@ -317,9 +317,10 @@ Arcade Window + Stream (после WELCOME)
 префаб-объект). Он помнит исходное состояние, историю undo/redo, выделение и
 кэш раскрытых префабов. `set_field()`/`clear_field()` пишут override или
 убирают его, `set_position()` двигает объект, `add_object()`, `delete()`,
-`duplicate()`, `create_prefab()` меняют список, `validate()` и `save()`
-проверяют и пишут JSON. `hit_test()`/`hit_test_box()` выбирают объекты,
-`geometry()`/`bounds()` дают мировые вершины и габариты.
+`duplicate()`, `create_prefab()` меняют список, `add_prefab_instance()`
+добавляет в сцену экземпляр префаба с override позиции и имени, `validate()`
+и `save()` проверяют и пишут JSON. `hit_test()`/`hit_test_box()` выбирают
+объекты, `geometry()`/`bounds()` дают мировые вершины и габариты.
 `set_parent()`/`clear_parent()` задают и убирают родителя по имени,
 `children()`/`descendants()` и `hierarchy_rows()` отдают дерево для панели
 объектов, а `drag_indices()` — выделение вместе с потомками для совместного
@@ -355,6 +356,9 @@ Arcade Window + Stream (после WELCOME)
 `component_template()` создают шаблон с классом по имени файла,
 `create_library_entry()` пишет стандартный файл, а `copy_library_entries()`
 копирует перетащенные файлы и папки с уникальными именами.
+`rename_library_entry()`, `duplicate_library_entry()` и
+`delete_library_entry()` выполняют действия из меню плитки; корень проекта
+и каталог `access` защищены от переименования и удаления.
 `PanelLayout` хранит состояние боковых панелей: пристыкована ли панель,
 к какому краю и в каком прямоугольнике она плавает. `viewport_rect()`
 отдаёт область мира, `detach()`/`dock()`/`toggle_dock()` переключают режим,
@@ -420,14 +424,21 @@ Arcade Window + Stream (после WELCOME)
 Отдельные OS-окна не создаются: Arcade/pyglet рассчитаны на одно окно.
 
 **Библиотека ассетов** (`_draw_asset_library`, `_library_press`,
-`_open_library_context`, `on_file_drop`) занимает нижнюю полосу окна и
-резервирует место через `PanelLayout.margin_bottom = STATUS_H + высота`.
+`_open_library_context`, `_open_library_file_context`, `on_file_drop`)
+занимает нижнюю полосу окна и резервирует место через
+`PanelLayout.margin_bottom = STATUS_H + высота`.
 Высота тянется за верхний край (`_library_resize`), плитки прокручиваются
 колесом, хлебные крошки переходят по каталогам, двойной клик открывает папку
-или загружает JSON-сцену/префаб через `EditorDocument.load()`. ПКМ строит
-меню стандартных файлов: скрипт, компонент, сцена, префаб и папка. Создание
-идёт через `_prompt` и `create_library_entry()`, а `on_file_drop()` принимает
-пути из проводника Windows и копирует их в текущую папку библиотеки.
+или загружает JSON-сцену/префаб через `EditorDocument.load()`.
+ПКМ по плитке строит меню файла: открыть, переименовать, дублировать,
+скопировать путь, показать в проводнике и удалить. ПКМ по пустому месту
+строит меню стандартных файлов: скрипт, компонент, сцена, префаб и папка.
+Создание идёт через `_prompt` и `create_library_entry()`, а
+`on_file_drop()` принимает пути из проводника Windows и копирует их в
+текущую папку библиотеки. Плитки префабов и сцен можно перетащить в
+рабочую область (`_library_drag`): префаб добавляется в сцену через
+`EditorDocument.add_prefab_instance()`, сцена открывается как документ.
+Призрак плитки и подсказка рисуются в `_draw_library_drag_ghost()`.
 
 **Выбор ассетов** (`_open_scripts_picker`, `_open_components_picker`,
 `_open_sprite_gallery`, `_draw_asset_picker`, `_draw_gallery`) сканирует

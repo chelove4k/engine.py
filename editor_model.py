@@ -21,7 +21,7 @@ from pathlib import Path
 
 from collision import polygon_bounds, transform_polygon
 from config import PROJECT_DIR, resolve_project_path
-from prefabs import PREFAB_FIELD, resolve_prefab
+from prefabs import PREFAB_FIELD, load_prefab, resolve_prefab
 from scene import (
     ENGINE_FIELDS,
     OBJECT_TYPE_RULES,
@@ -353,6 +353,77 @@ def create_library_entry(directory, kind, name) -> Path:
 
     target.write_text(content, encoding="utf-8", newline="\n")
     return target
+
+
+def _mutable_library_path(path) -> Path:
+    """Путь элемента библиотеки, который можно менять.
+
+    Корень проекта и каталог ``access`` защищены: их переименование или
+    удаление сломало бы все пути сцены.
+    """
+
+    source = resolve_library_path(path)
+    protected = {
+        PROJECT_DIR.resolve(),
+        (PROJECT_DIR / "access").resolve(),
+    }
+    if source in protected:
+        raise ValueError(f"Нельзя изменить корневой каталог: {source.name}")
+    return source
+
+
+def rename_library_entry(path, name) -> Path:
+    """Переименовывает файл или папку библиотеки.
+
+    Если у файла не указано расширение, сохраняется прежнее.  Существующий
+    элемент не перезаписывается.
+    """
+
+    source = _mutable_library_path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"Элемент не найден: {source}")
+
+    cleaned = sanitize_library_name(name)
+    if not cleaned:
+        raise ValueError("Пустое имя")
+
+    target_name = cleaned
+    if source.is_file() and not Path(cleaned).suffix and source.suffix:
+        target_name = f"{cleaned}{source.suffix}"
+    target = source.parent / target_name
+    if target == source:
+        return source
+    if target.exists():
+        raise ValueError(f"Имя уже занято: {target.name}")
+    source.rename(target)
+    return target
+
+
+def duplicate_library_entry(path) -> Path:
+    """Создаёт копию файла или папки рядом с оригиналом."""
+
+    source = _mutable_library_path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"Элемент не найден: {source}")
+    if source.is_dir():
+        target = unique_path(source.parent, source.name, keep_suffix=False)
+        shutil.copytree(source, target)
+    else:
+        target = unique_path(source.parent, source.name)
+        shutil.copy2(source, target)
+    return target
+
+
+def delete_library_entry(path) -> None:
+    """Удаляет файл или папку библиотеки."""
+
+    source = _mutable_library_path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"Элемент не найден: {source}")
+    if source.is_dir():
+        shutil.rmtree(source)
+    else:
+        source.unlink()
 
 
 def copy_library_entries(directory, sources) -> list[Path]:
@@ -1500,6 +1571,42 @@ class EditorDocument:
         return self.add_object(
             make_object(object_type, name, name, x, y)
         )
+
+    def add_prefab_instance(
+        self, path, x=0.0, y=0.0, *, name=None
+    ) -> int:
+        """Добавляет экземпляр префаба в точку ``x``, ``y``.
+
+        В сцене сохраняется только ссылка ``prefab`` и overrides имени и
+        позиции — как у экземпляров, созданных через «В префаб».
+        """
+
+        if not self.is_scene:
+            raise ValueError("В префаб нельзя добавить второй объект")
+        template = load_prefab(str(path))
+        object_type = template.get("object_type")
+        if not isinstance(object_type, str) or not object_type:
+            raise ValueError(f"В префабе нет object_type: {path}")
+
+        base_name = python_class_name(Path(path).stem, "prefab")
+        identity = template.get("id")
+        if not isinstance(identity, dict):
+            identity = {}
+        class_name = identity.get("class") or base_name
+        default_name = identity.get("name") or base_name
+        chosen = str(name).strip() if name else str(default_name)
+        chosen = self.unique_name(chosen or base_name)
+        instance = {PREFAB_FIELD: project_relative(path)}
+        instance["id"] = {
+            "name": chosen,
+            "class": class_name,
+            "type": object_type,
+        }
+        if isinstance(template.get("visual"), dict):
+            instance["visual"] = {
+                "position": [float(x), float(y)]
+            }
+        return self.add_object(instance)
 
     def delete(self, indices=None) -> int:
         if not self.is_scene:

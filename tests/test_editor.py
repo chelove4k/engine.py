@@ -21,6 +21,8 @@ from editor_model import (
     copy_library_entries,
     create_library_entry,
     default_library_name,
+    delete_library_entry,
+    duplicate_library_entry,
     filter_assets,
     format_component_value,
     library_kind,
@@ -29,6 +31,7 @@ from editor_model import (
     make_object_from_form,
     parse_component_value,
     project_relative,
+    rename_library_entry,
     resolve_library_path,
     scan_access_assets,
     script_template,
@@ -218,6 +221,23 @@ class EditorDocumentTests(EditorTestCase):
             self.assertEqual(data["object_type"], object_type)
 
         self.assertEqual(document.object_count(), len(OBJECT_TYPES))
+
+    def test_add_prefab_instance_places_override(self):
+        prefab_path = self.prefab()
+        document = EditorDocument.new()
+
+        index = document.add_prefab_instance(prefab_path, 12, -4)
+
+        entry = document.entry(index)
+        self.assertEqual(Path(entry["prefab"]), Path(prefab_path).resolve())
+        self.assertEqual(entry["id"]["name"], "crate")
+        self.assertEqual(entry["id"]["class"], "crate")
+        self.assertEqual(entry["id"]["type"], "static_object")
+        self.assertEqual(entry["visual"]["position"], [12.0, -4.0])
+        validate_object_data(document.view(index))
+
+        second = document.add_prefab_instance(Path(prefab_path), 0, 0)
+        self.assertEqual(document.label(second), "crate_2")
 
     def test_make_object_validates(self):
         for object_type in OBJECT_TYPES:
@@ -976,6 +996,15 @@ class AssetScanTests(EditorTestCase):
 
 
 class AssetLibraryTests(EditorTestCase):
+    def project_temp_dir(self):
+        access = PROJECT_DIR / "access"
+        access.mkdir(parents=True, exist_ok=True)
+        directory = Path(
+            tempfile.mkdtemp(prefix="editor_library_", dir=access)
+        )
+        self.addCleanup(shutil.rmtree, directory, True)
+        return directory
+
     def test_library_kind_detects_engine_files(self):
         base = Path(self.directory) / "access"
         (base / "scripts" / "nested").mkdir(parents=True)
@@ -1107,6 +1136,71 @@ class AssetLibraryTests(EditorTestCase):
 
         with self.assertRaises(ValueError):
             copy_library_entries(source_root, [source_root])
+
+    def test_rename_entry_keeps_extension_and_rejects_collision(self):
+        root = self.project_temp_dir()
+        source = root / "hero.py"
+        source.write_text("class hero: pass", encoding="utf-8")
+
+        target = rename_library_entry(source, "villain")
+
+        self.assertEqual(target.name, "villain.py")
+        self.assertFalse(source.exists())
+        self.assertEqual(
+            target.read_text(encoding="utf-8"), "class hero: pass"
+        )
+        self.assertEqual(rename_library_entry(target, "villain.py"), target)
+
+        other = root / "other.py"
+        other.write_text("", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            rename_library_entry(target, "other")
+
+        folder = root / "assets"
+        folder.mkdir()
+        renamed_folder = rename_library_entry(folder, "arts")
+        self.assertEqual(renamed_folder.name, "arts")
+        self.assertTrue(renamed_folder.is_dir())
+
+        with self.assertRaises(ValueError):
+            rename_library_entry(PROJECT_DIR / "access", "assets")
+
+    def test_duplicate_entry_makes_unique_copy(self):
+        root = self.project_temp_dir()
+        source = root / "note.txt"
+        source.write_text("hello", encoding="utf-8")
+
+        first = duplicate_library_entry(source)
+        second = duplicate_library_entry(source)
+
+        self.assertEqual(first.name, "note 2.txt")
+        self.assertEqual(second.name, "note 3.txt")
+        self.assertEqual(first.read_text(encoding="utf-8"), "hello")
+
+        folder = root / "assets"
+        folder.mkdir()
+        (folder / "inner.txt").write_text("inner", encoding="utf-8")
+        copied = duplicate_library_entry(folder)
+        self.assertEqual(copied.name, "assets 2")
+        self.assertEqual(
+            (copied / "inner.txt").read_text(encoding="utf-8"), "inner"
+        )
+
+    def test_delete_entry_removes_files_and_folders(self):
+        root = self.project_temp_dir()
+        file = root / "stale.txt"
+        file.write_text("", encoding="utf-8")
+        folder = root / "old"
+        folder.mkdir()
+        (folder / "inner.txt").write_text("", encoding="utf-8")
+
+        delete_library_entry(file)
+        delete_library_entry(folder)
+
+        self.assertFalse(file.exists())
+        self.assertFalse(folder.exists())
+        with self.assertRaises(ValueError):
+            delete_library_entry(PROJECT_DIR / "access")
 
     def test_resolve_library_path_rejects_outside_project(self):
         with self.assertRaises(ValueError):

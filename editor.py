@@ -20,6 +20,7 @@ import argparse
 import math
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -39,12 +40,15 @@ from editor_model import (
     copy_library_entries,
     create_library_entry,
     default_library_name,
+    delete_library_entry,
+    duplicate_library_entry,
     filter_assets,
     format_component_value,
     list_library_directory,
     make_object_from_form,
     parse_component_value,
     project_relative,
+    rename_library_entry,
     resolve_library_path,
     scan_access_assets,
 )
@@ -152,6 +156,8 @@ LIBRARY_GAP = 8
 LIBRARY_PAD = 10
 LIBRARY_RESIZE_TOLERANCE = 4
 LIBRARY_DOUBLE_CLICK = 0.45
+LIBRARY_DRAG_KINDS = frozenset({"prefab", "scene"})
+LIBRARY_DRAG_THRESHOLD = 4
 
 LIBRARY_CREATE_DIRS = {
     "script": ("access", "scripts"),
@@ -291,6 +297,7 @@ class SceneEditor(arcade.Window):
         self._library_selected = None
         self._library_context = None
         self._library_resize = None
+        self._library_drag = None
         self._library_last_click = (0.0, None)
 
         self._status_text = ""
@@ -616,6 +623,8 @@ class SceneEditor(arcade.Window):
         self._draw_panel_resizers()
         self._draw_labels()
         self._draw_asset_library()
+        if self._library_drag is not None:
+            self._draw_library_drag_ghost()
         for name in self.panels.floating_panels():
             rect = self._panel_rect(name)
             self._draw_floating_frame(rect)
@@ -1116,8 +1125,8 @@ class SceneEditor(arcade.Window):
         )
         self._draw_library_breadcrumbs(left + 80, header_y)
         caption = (
-            f"{len(self._library_entries)} · ПКМ — создать · "
-            "двойной клик — открыть"
+            f"{len(self._library_entries)} · ПКМ — действия · "
+            "префаб или сцену можно перетащить в сцену"
         )
         self.text(
             self._truncate(caption, max(160, width - 520), 10),
@@ -1255,7 +1264,12 @@ class SceneEditor(arcade.Window):
 
     def _library_press(self, x, y, button, modifiers):
         if button == arcade.MOUSE_BUTTON_RIGHT:
-            self._open_library_context(x, y)
+            entry = self._library_entry_at(x, y)
+            if entry is not None:
+                self._library_selected = entry["path"]
+                self._open_library_file_context(x, y, entry)
+            else:
+                self._open_library_context(x, y)
             return
         if button != arcade.MOUSE_BUTTON_LEFT:
             return
@@ -1289,6 +1303,13 @@ class SceneEditor(arcade.Window):
             self._library_last_click = (0.0, None)
             self._library_open(entry)
             return
+
+        if entry["kind"] in LIBRARY_DRAG_KINDS:
+            self._library_drag = {
+                "entry": entry,
+                "start": (x, y),
+                "moved": False,
+            }
 
         kind_label = LIBRARY_KIND_LABELS.get(entry["kind"], entry["kind"])
         self.set_status(
@@ -1335,6 +1356,232 @@ class SceneEditor(arcade.Window):
                 ("Обновить", self._library_refresh),
             ],
         }
+
+    def _open_library_file_context(self, x, y, entry):
+        self._library_context = {
+            "x": x,
+            "y": y,
+            "items": [
+                ("Открыть", lambda: self._library_open(entry)),
+                None,
+                (
+                    "Переименовать",
+                    lambda: self._library_begin_rename(entry),
+                ),
+                ("Дублировать", lambda: self._library_duplicate(entry)),
+                None,
+                ("Скопировать путь", lambda: self._library_copy_path(entry)),
+                (
+                    "Показать в проводнике",
+                    lambda: self._library_reveal(entry),
+                ),
+                None,
+                ("Удалить", lambda: self._library_begin_delete(entry)),
+            ],
+        }
+
+    def _library_begin_rename(self, entry):
+        self._prompt = {
+            "title": "Переименовать",
+            "hint": (
+                "Новое имя для "
+                f"{project_relative(entry['path'])}; Esc — отмена"
+            ),
+            "buffer": entry["name"],
+            "on_submit": lambda text: self._library_rename(entry, text),
+        }
+
+    def _library_rename(self, entry, text):
+        target = rename_library_entry(entry["path"], text)
+        if target == entry["path"]:
+            self.set_status("Имя не изменилось", seconds=5.0)
+            return
+        self._library_update_open_path(entry["path"], target)
+        self._library_dir = target.parent
+        self._library_refresh()
+        self._library_selected = target.resolve()
+        self.set_status(
+            f"Переименовано: {entry['name']} → {target.name}",
+            ok=True, seconds=6.0,
+        )
+
+    def _library_duplicate(self, entry):
+        target = duplicate_library_entry(entry["path"])
+        self._library_dir = target.parent
+        self._library_refresh()
+        self._library_selected = target.resolve()
+        self.set_status(
+            f"Создана копия: {target.name}", ok=True, seconds=6.0
+        )
+
+    def _library_begin_delete(self, entry):
+        self._prompt = {
+            "title": f"Удалить «{entry['name']}»?",
+            "hint": (
+                "Введите имя, чтобы подтвердить; Esc — отмена"
+            ),
+            "buffer": entry["name"],
+            "on_submit": lambda text: self._library_delete(entry, text),
+        }
+
+    def _library_delete(self, entry, text):
+        if str(text).strip() != entry["name"]:
+            raise ValueError("Имя не совпало — удаление отменено")
+        delete_library_entry(entry["path"])
+        forgot = self._library_forget_open_path(entry["path"])
+        self._library_selected = None
+        self._library_refresh()
+        message = f"Удалено: {entry['name']}"
+        if forgot:
+            message += " · открытый документ остался без файла"
+        self.set_status(message, ok=True, seconds=6.0)
+
+    def _library_copy_path(self, entry):
+        path = project_relative(entry["path"])
+        setter = getattr(self, "set_clipboard_text", None)
+        try:
+            if setter is None:
+                raise RuntimeError("буфер обмена недоступен")
+            setter(path)
+        except Exception as error:
+            self.set_status(
+                f"Не удалось скопировать путь: {error}",
+                error=True, seconds=6.0,
+            )
+            return
+        self.set_status(f"Путь скопирован: {path}", ok=True, seconds=6.0)
+
+    def _library_reveal(self, entry):
+        target = str(entry["path"])
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", target])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", target])
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except OSError as error:
+            self.set_status(
+                f"Не удалось открыть проводник: {error}",
+                error=True, seconds=6.0,
+            )
+            return
+        self.set_status(
+            f"Открыто в проводнике: {entry['name']}", ok=True, seconds=5.0
+        )
+
+    def _library_update_open_path(self, source, target):
+        path = self.doc.path
+        if path is None:
+            return
+        if path == source:
+            self.doc.path = target
+            return
+        try:
+            relative = path.relative_to(source)
+        except ValueError:
+            return
+        self.doc.path = target / relative
+
+    def _library_forget_open_path(self, source):
+        path = self.doc.path
+        if path is None:
+            return False
+        try:
+            path.relative_to(source)
+        except ValueError:
+            return False
+        self.doc.path = None
+        return True
+
+    def _library_place_prefab(self, entry, x, y):
+        if not self.doc.is_scene:
+            self.set_status(
+                "Префаб можно перетащить только в сцену", error=True
+            )
+            return
+        world_x, world_y = self.screen_to_world(x, y)
+        try:
+            index = self.doc.add_prefab_instance(
+                entry["path"], world_x, world_y
+            )
+        except Exception as error:
+            self.set_status(
+                f"Не удалось добавить префаб: {error}",
+                error=True, seconds=8.0,
+            )
+            return
+        self.doc.select(index)
+        self._sync()
+        self.set_status(
+            f"Добавлен префаб: {entry['name']}", ok=True, seconds=6.0
+        )
+
+    def _library_release(self, x, y):
+        drag = self._library_drag
+        self._library_drag = None
+        if drag is None or not drag["moved"]:
+            return
+        entry = drag["entry"]
+        if not self.in_viewport(x, y):
+            return
+        if entry["kind"] == "prefab":
+            self._library_place_prefab(entry, x, y)
+        elif entry["kind"] == "scene":
+            self._library_open(entry)
+
+    def _draw_library_drag_ghost(self):
+        drag = self._library_drag
+        if drag is None or not drag["moved"]:
+            return
+        entry = drag["entry"]
+        x, y = self._mouse
+        in_view = self.in_viewport(x, y)
+
+        if in_view:
+            left, bottom, right, top = self.viewport_rect()
+            arcade.draw_lbwh_rectangle_outline(
+                left + 2, bottom + 2,
+                max(1.0, right - left - 4),
+                max(1.0, top - bottom - 4),
+                COL_ACCENT, 2,
+            )
+            arcade.draw_line(x - 11, y, x + 11, y, COL_ACCENT, 2)
+            arcade.draw_line(x, y - 11, x, y + 11, COL_ACCENT, 2)
+
+        color = LIBRARY_ICON_COLORS.get(
+            entry["kind"], LIBRARY_ICON_COLORS["file"]
+        )
+        width = min(
+            max(150.0, len(entry["name"]) * 7.2 + 62), 280.0
+        )
+        height = 34.0
+        left = _clamp(x + 14, 4, max(4, self.width - width - 4))
+        bottom = _clamp(y - height / 2, 4, self.height - height - 4)
+        arcade.draw_lbwh_rectangle_filled(
+            left, bottom, width, height, (30, 36, 44, 235)
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left, bottom, width, height,
+            COL_ACCENT if in_view else COL_BORDER, 1,
+        )
+        arcade.draw_lbwh_rectangle_filled(
+            left + 6, bottom + 8, 18, 18, color
+        )
+        self.text(
+            self._truncate(entry["name"], width - 38, 10),
+            left + 30, bottom + height / 2,
+            COL_TEXT, 10, anchor_y="center",
+        )
+        if not in_view:
+            hint = "перенесите в рабочую область"
+        elif entry["kind"] == "prefab":
+            hint = "отпустите в сцене"
+        else:
+            hint = "отпустите — сцена откроется"
+        self.text(
+            hint, left + 6, bottom - 12, COL_MUTED, 9,
+        )
 
     def _library_menu_layout(self):
         state = self._library_context
@@ -3383,6 +3630,13 @@ class SceneEditor(arcade.Window):
         if self._panel_drag is not None:
             self._panel_drag_move(x, y)
             return
+        if self._library_drag is not None:
+            start_x, start_y = self._library_drag["start"]
+            if not self._library_drag["moved"]:
+                if abs(x - start_x) + abs(y - start_y) < LIBRARY_DRAG_THRESHOLD:
+                    return
+                self._library_drag["moved"] = True
+            return
         if self._hier_drag is not None:
             start_x, start_y = self._hier_drag["start"]
             if not self._hier_drag["moved"]:
@@ -3423,6 +3677,8 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        if self._library_drag is not None and button == arcade.MOUSE_BUTTON_LEFT:
+            self._library_release(x, y)
         if self._library_resize is not None:
             self._library_resize = None
         if self._resize is not None:
@@ -4699,7 +4955,7 @@ def _run_self_test(window):
                     document.undo()
 
     # Библиотека ассетов: нижняя область, прокрутка, выделение,
-    # изменение высоты и контекстное меню создания.
+    # изменение высоты, меню файла и перетаскивание в сцену.
     library_left, library_bottom, library_right, library_top = (
         window._library_rect()
     )
@@ -4732,19 +4988,51 @@ def _run_self_test(window):
             "клик по плитке библиотеки не выбрал файл",
         )
 
-    window._open_library_context(tile_x, tile_y)
-    check(
-        window._library_context is not None,
-        "ПКМ в библиотеке не открыла меню создания",
+    if window._library_tiles:
+        window._library_last_click = (0.0, None)
+        window._library_press(
+            tile_x, tile_y, arcade.MOUSE_BUTTON_RIGHT, 0
+        )
+        labels = []
+        if window._library_context is not None:
+            layout = window._library_menu_layout()
+            labels = [row[4] for row in layout[4]] if layout else []
+        check(
+            "Переименовать" in labels and "Дублировать" in labels
+            and "Удалить" in labels,
+            "ПКМ по файлу не открыла меню действий с файлом",
+        )
+        check(
+            "Создать сцену" not in labels,
+            "ПКМ по файлу показала меню создания, а не действий",
+        )
+        if window._library_context is not None:
+            window._draw_library_context()
+            window._library_context_press(2, window.height - 2)
+            check(
+                window._library_context is None,
+                "клик вне меню файла не закрыл меню",
+            )
+
+    empty_x = library_left + 2
+    empty_y = library_top - LIBRARY_HEADER_H - 30
+    window._library_press(
+        empty_x, empty_y, arcade.MOUSE_BUTTON_RIGHT, 0
     )
+    labels = []
     if window._library_context is not None:
         layout = window._library_menu_layout()
-        check(layout is not None and bool(layout[4]), "меню создания пустое")
+        labels = [row[4] for row in layout[4]] if layout else []
+    check(
+        "Создать сцену" in labels,
+        "ПКМ по пустому месту не открыла меню создания",
+    )
+    if window._library_context is not None:
         window._draw_library_context()
         window._library_context_press(2, window.height - 2)
         check(
             window._library_context is None,
-            "клик вне меню не закрыл меню создания",
+            "клик вне меню создания не закрыл меню",
         )
 
     start_height = window._library_height
@@ -4780,6 +5068,104 @@ def _run_self_test(window):
             "библиотека не перешла в каталог скриптов",
         )
     window._library_go(original_dir)
+
+    prefabs_dir = PROJECT_DIR / "access" / "prefabs"
+    added_prefab = None
+    if prefabs_dir.is_dir():
+        window._library_go(prefabs_dir)
+        window._draw_asset_library()
+        prefab_tile = next(
+            (
+                item for item in window._library_tiles
+                if item[4]["kind"] == "prefab"
+            ),
+            None,
+        )
+        if prefab_tile is not None:
+            before = document.object_count()
+            tile_x = (prefab_tile[0] + prefab_tile[2]) / 2
+            tile_y = (prefab_tile[1] + prefab_tile[3]) / 2
+            view_left, view_bottom, view_right, view_top = (
+                window.viewport_rect()
+            )
+            drop_x = (view_left + view_right) / 2
+            drop_y = (view_bottom + view_top) / 2
+            window._library_last_click = (0.0, None)
+            window.on_mouse_press(
+                tile_x, tile_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            check(
+                window._library_drag is not None,
+                "префаб не начал перетаскивание из библиотеки",
+            )
+            window.on_mouse_drag(
+                drop_x, drop_y, drop_x - tile_x, drop_y - tile_y,
+                arcade.MOUSE_BUTTON_LEFT, 0,
+            )
+            window.on_mouse_release(
+                drop_x, drop_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            check(
+                window._library_drag is None,
+                "перетаскивание из библиотеки не завершилось",
+            )
+            check(
+                document.object_count() == before + 1,
+                "префаб из библиотеки не добавился в сцену: "
+                f"{window._status_text}",
+            )
+            if document.object_count() == before + 1:
+                instance = document.entry(before)
+                check(
+                    instance.get("prefab")
+                    == project_relative(prefab_tile[4]["path"]),
+                    "экземпляр префаба не ссылается на файл библиотеки",
+                )
+                added_prefab = document.entry(before)
+        window._library_go(original_dir)
+
+    if added_prefab is not None:
+        document.undo()
+        window._sync()
+
+    scenes_dir = PROJECT_DIR / "access" / "scenes"
+    if scenes_dir.is_dir():
+        window._library_go(scenes_dir)
+        window._draw_asset_library()
+        scene_tile = next(
+            (
+                item for item in window._library_tiles
+                if item[4]["kind"] == "scene"
+                and item[4]["path"].name == "scene1.json"
+            ),
+            None,
+        )
+        if scene_tile is not None:
+            tile_x = (scene_tile[0] + scene_tile[2]) / 2
+            tile_y = (scene_tile[1] + scene_tile[3]) / 2
+            view_left, view_bottom, view_right, view_top = (
+                window.viewport_rect()
+            )
+            drop_x = (view_left + view_right) / 2
+            drop_y = (view_bottom + view_top) / 2
+            window._library_last_click = (0.0, None)
+            window.on_mouse_press(
+                tile_x, tile_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            window.on_mouse_drag(
+                drop_x, drop_y, drop_x - tile_x, drop_y - tile_y,
+                arcade.MOUSE_BUTTON_LEFT, 0,
+            )
+            window.on_mouse_release(
+                drop_x, drop_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            check(
+                window.doc is not document
+                and window.doc.path == scene_tile[4]["path"].resolve(),
+                "перетаскивание сцены в область мира не открыло её",
+            )
+            window._open_document(document)
+        window._library_go(original_dir)
 
     return problems
 
