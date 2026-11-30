@@ -314,8 +314,10 @@ python editor.py access/prefabs/crate.json        # открыть префаб
 Читаются только поля, видимые для выбранного типа: значения, оставшиеся от
 другого типа, на создание не влияют. Имя проверяется на уникальность,
 числа — на конечность; после создания объект выделяется и сразу доступен
-в инспекторе. Конструктор работает только в сцене: префаб — это уже готовый
-объект, и второй в него не добавляется.
+в инспекторе. `static_object` и `dynamic_object` получают коллайдер
+`transform` 32×32 — добавить его позже из инспектора нельзя. Конструктор
+работает только в сцене: префаб — это уже готовый объект, и второй в него
+не добавляется.
 
 ### Выбор ассетов из `access`
 
@@ -506,12 +508,12 @@ python tests/stress_net.py --players 8 --duration 30
 
 | `object_type` | Допустимые компоненты | Обязательные компоненты |
 | --- | --- | --- |
-| `static_object` | `id`, `visual`, `scripting`, `transform` + кастомные | `id` |
-| `dynamic_object` | `id`, `visual`, `scripting`, `transform` + кастомные | нет |
-| `background_object` | `visual`, `transform` + кастомные | `visual` |
-| `camera` | `id`, `visual`, `transform` + кастомные | `id`, `visual` |
-| `manager` | `id`, `scripting` + кастомные | `id`, `scripting` |
-| `trigger_object` | `id`, `scripting`, `trigger` + кастомные | `id`, `trigger` |
+| `static_object` | `id`, `visual`, `scripting`, `transform`, `components` + кастомные | `id` |
+| `dynamic_object` | `id`, `visual`, `scripting`, `transform`, `components` + кастомные | нет |
+| `background_object` | `visual`, `transform`, `components` + кастомные | `visual` |
+| `camera` | `id`, `visual`, `transform`, `components` + кастомные | `id`, `visual` |
+| `manager` | `id`, `scripting`, `components` + кастомные | `id`, `scripting` |
+| `trigger_object` | `id`, `scripting`, `trigger`, `components` + кастомные | `id`, `trigger` |
 
 Любой другой верхнеуровневый ключ считается кастомным компонентом. Имя ключа
 должно совпадать с именем класса и файла в `access/components`, а значение —
@@ -524,8 +526,9 @@ python tests/stress_net.py --players 8 --duration 30
 ```
 
 Обёртки `path` и `properties` для такого компонента не нужны. Старый массив
-`components` с `path`/`properties` продолжает поддерживаться для
-совместимости.
+`components` с `path`/`properties` продолжает поддерживаться у **всех**
+встроенных типов — это просто устаревшая форма записи тех же кастомных
+компонентов.
 
 `id.type`, если он указан, должен совпадать с `object_type`. Identity
 хранится в `IdCache`, визуальные данные — в `VisualCache`; они не
@@ -604,9 +607,10 @@ python tests/stress_net.py --players 8 --duration 30
 
 - Относительные пути префабов разрешаются от каталога проекта — так же, как
   пути к спрайтам и скриптам.
-- Для `static_object`, `camera` и `manager` укажите `id` экземпляра: в самом
-  префабе его можно не хранить, это шаблон. Имена лучше делать уникальными,
-  иначе `find_object` вернёт только первый объект.
+- Для типов с Identity (`static_object`, `dynamic_object`, `camera`,
+  `manager`, `trigger_object`) укажите `id` экземпляра: в самом префабе его
+  можно не хранить, это шаблон. Имена лучше делать уникальными, иначе
+  `find_object` вернёт только первый объект.
 - Префаб может ссылаться на другой префаб; циклические ссылки отклоняются.
 - Поля `_id`, `object_id`, `render_id` и `_generation` назначает движок, их
   нельзя задавать ни в сцене, ни в префабе.
@@ -651,15 +655,23 @@ new_object = self.create_object("""
 
 ### Типы объектов
 
-- `static_object` — объект с Identity; Visual, Transform и Scripting
-  необязательны.
-- `dynamic_object` — произвольное сочетание Identity, Visual и Scripting.
-- `background_object` — объект только с Visual.
-- `camera` — именованная визуальная цель, за которой может следить камера.
-- `manager` — объект Identity и Scripting для системного поведения.
+- `static_object` — объект с Identity (обязателен); Visual, Transform,
+  Scripting и кастомные компоненты необязательны.
+- `dynamic_object` — Identity (необязателен), Visual, Transform, Scripting
+  и кастомные компоненты в любом сочетании. `transform` требует `visual`:
+  это коллайдер, привязанный к позиции, повороту и масштабу картинки.
+- `background_object` — Visual (обязателен) и необязательный Transform;
+  Identity и Scripting запрещены.
+- `camera` — именованная визуальная цель: Identity и Visual обязательны,
+  Transform необязателен.
+- `manager` — Identity и Scripting для системного поведения.
 - `trigger_object` — Identity и Trigger: выпуклый полигон и фильтр
   срабатывания; Scripting необязателен, скрипты зоны получают события
-  входа и выхода.
+  входа и выхода. Visual и Transform запрещены — геометрию зоны задаёт
+  сам `trigger`.
+
+Кастомные компоненты верхнего уровня (и устаревший массив `components`)
+разрешены любому типу, включая `trigger_object`.
 
 ### Функции скриптов
 

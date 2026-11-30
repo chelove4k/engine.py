@@ -1058,6 +1058,21 @@ class ValidationTests(unittest.TestCase):
             }],
         })
 
+    def test_legacy_components_list_is_valid_for_trigger_object(self):
+        # Массив components — устаревшая, но поддерживаемая форма записи
+        # пользовательских компонентов; она допустима у всех типов.
+        validate_object_data({
+            "object_type": "trigger_object",
+            "id": {"name": "arena", "class": "Zone"},
+            "trigger": {
+                "polygon": [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+            },
+            "components": [{
+                "path": "access/components/rotate_on_click.py",
+                "properties": {"degrees": 90},
+            }],
+        })
+
     def test_trigger_object_is_valid(self):
         validate_object_data({
             "object_type": "trigger_object",
@@ -1126,6 +1141,32 @@ class ValidationTests(unittest.TestCase):
                 "scripts": ["access/scripts/zone.py"],
             },
         })
+
+    def test_dynamic_object_allows_transform_collider(self):
+        validate_object_data({
+            "object_type": "dynamic_object",
+            "id": {"name": "runner", "class": "Player"},
+            "visual": {
+                "sprite": "None",
+                "position": [0, 0],
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+            "transform": {
+                "polygon": [[-8, -8], [8, -8], [8, 8], [-8, 8]],
+            },
+        })
+
+    def test_transform_requires_visual(self):
+        with self.assertRaises(ValueError):
+            validate_object_data({
+                "object_type": "dynamic_object",
+                "id": {"name": "runner", "class": "Player"},
+                "transform": {
+                    "polygon": [[-8, -8], [8, -8], [8, 8], [-8, 8]],
+                },
+            })
 
     def test_stress_motion_scene_is_valid(self):
         scene_path = (

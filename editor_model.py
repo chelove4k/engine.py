@@ -173,8 +173,12 @@ def make_object(
     """Собирает валидный объект выбранного типа для добавления в сцену.
 
     ``layer`` и ``sprite`` применяются только к типам с ``visual``; для
-    менеджера и триггера они игнорируются.  ``scripts`` задаёт скрипты
-    объекта: у триггера они получают события входа и выхода объекта из зоны.
+    менеджера и триггера они игнорируются.  Статическим и динамическим
+    объектам сразу добавляется коллайдер ``transform`` — иначе создать его
+    из редактора было бы нельзя, а без него объект не участвует в проверках
+    столкновений (в триггер-зонах от него остаётся только точка).
+    ``scripts`` задаёт скрипты объекта: у триггера они получают события
+    входа и выхода объекта из зоны.
     """
 
     if object_type not in OBJECT_TYPES:
@@ -216,7 +220,7 @@ def make_object(
         "id": identity,
         "visual": default_visual(x, y, layer, sprite),
     }
-    if object_type == "static_object":
+    if object_type in ("static_object", "dynamic_object"):
         data["transform"] = {"polygon": copy.deepcopy(_DEFAULT_POLYGON)}
     if scripts and "scripting" in OBJECT_TYPE_RULES[object_type]["allowed"]:
         data["scripting"] = {"scripts": scripts}

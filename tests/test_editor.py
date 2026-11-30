@@ -205,7 +205,7 @@ class EditorDocumentTests(EditorTestCase):
     def test_make_object_component_set_per_type(self):
         expected = {
             "static_object": {"id", "visual", "transform"},
-            "dynamic_object": {"id", "visual"},
+            "dynamic_object": {"id", "visual", "transform"},
             "background_object": {"visual"},
             "camera": {"id", "visual"},
             "manager": {"id", "scripting"},

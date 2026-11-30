@@ -291,7 +291,7 @@ Arcade Window + Stream (после WELCOME)
 
 - `OBJECT_TYPE_RULES` — допустимые и обязательные компоненты для
   `static_object`, `dynamic_object`, `background_object`, `camera`, `manager`,
-  `trigger_object`.
+  `trigger_object`; устаревший массив `components` разрешён каждому типу.
 - `custom_component_names()` — верхнеуровневые ключи, которые являются
   компонентами.
 - `resolve_component_path()` — `access/components/<name>.py`.
@@ -333,7 +333,9 @@ Arcade Window + Stream (после WELCOME)
 `filter_assets()` фильтрует пути по всем словам запроса. `OBJECT_FORM_FIELDS`
 задаёт набор полей конструктора для каждого типа, а
 `make_object_from_form()` читает только их: значения, скрытые для выбранного
-типа, не влияют на создание. Для префаба без `id` проверка подставляет
+типа, не влияют на создание. `static_object` и `dynamic_object` при создании
+получают `transform` 32×32 — иначе коллайдер нельзя было бы добавить из
+редактора. Для префаба без `id` проверка подставляет
 служебный identity — имя и класс такого шаблона задаёт экземпляр в сцене.
 `set_components()` заменяет набор пользовательских компонентов верхнего
 уровня, сохраняя свойства уже подключённых и не удаляя унаследованные из
