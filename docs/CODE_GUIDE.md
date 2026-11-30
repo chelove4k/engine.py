@@ -25,7 +25,7 @@
 | Публичный API | `pyengine.py` | То, с чем работает автор скрипта: `GameObject`, `script`, `Component`, ввод, камера |
 | Ядро/процессы | `render.py`, `stream.py`, `scripter_runner.py`, `server_main.py`, `client_main.py` | Окно, реестр объектов, исполнение скриптов, запуск сервера и клиента |
 | Инфраструктура | `memory_lib.py`, `config.py`, `scene.py`, `prefabs.py`, `collision.py`, `caches.py`, `console.py`, `audio.py` | Разделяемая память, валидация сцен, префабы, коллизии, консоль, звук |
-| Инструменты | `editor.py`, `editor_model.py`, `tools/` | Визуальный редактор сцен, модель его документа, служебные скрипты |
+| Инструменты | `editor.py`, `editor_model.py`, `debug_tools.py`, `tools/` | Визуальный редактор сцен, модель его документа, мини-консоль отладки, служебные скрипты |
 | Сеть | `net/*` | Протокол, транспорт, сервер, клиент, предсказание и снапшоты |
 
 Главная мысль: **одна и та же симуляция** исполняется в процессе
@@ -150,13 +150,20 @@ Arcade Window + Stream (после WELCOME)
     `_apply_net_corrections()` гасит поправку на экране и отправляет истинное
     состояние в `Stream` командой `net_correction`, чтобы предсказание
     продолжило с серверной позиции, а не копило сдвиг;
-  - `on_draw()` — отрисовка спрайтов, оверлеев и коллизий.
+  - `on_draw()` — отрисовка спрайтов, оверлеев и коллизий;
+  - отладочный режим (`--debug`): `_debug_toggle_free_camera()`,
+    `_update_debug_camera()` и `_debug_toggle_console()` перехватывают ввод,
+    `_debug_execute()` разбирает команды, а `_poll_debug_console()` читает
+    ответы `Stream` из `console_out_stream`; `_draw_debug_overlay()` рисует
+    журнал и строку ввода.
 - `ManagedQueue` и наследники (`RenderInQueue`, `MainInQueue`,
   `ProccesInQueue` и т.д.) — тонкие обёртки над `multiprocessing.Queue`.
 - `tact_counter()` — часы одиночной игры: публикует `tick` и `time`.
 - `_connect_net_client()` — подключение с повторами и проверкой хэшей.
 - `_start_host_server()` — запуск `server_main.py` подпроцессом для `--mode host`.
-- `main()` — разбор аргументов и сборка процессов для `solo` / `join` / `host`.
+- `main()` — разбор аргументов и сборка процессов для `solo` / `join` / `host`;
+  `--debug` включает встроенную консоль и свободную камеру, `--no-console`
+  отключает внешний консольный поток.
 
 **Ключевая деталь:** клиентский `Stream` создаётся **после** `WELCOME`, чтобы
 не запустить чужие `replicate`-скрипты и знать свой `owner_render_id`.
@@ -334,6 +341,18 @@ Arcade Window + Stream (после WELCOME)
 пустое значение удаляет ключ, потому что `validate_trigger` не принимает
 пустые списки.
 
+### `debug_tools.py` — мини-консоль и запуск теста
+
+**Зачем:** отделить буфер ввода и сборку команды запуска от Arcade, чтобы
+проверять их обычными юнит-тестами.
+
+**Что внутри:** `DebugConsole` хранит строку ввода, журнал `(вид, текст)`,
+историю команд и прокрутку; `split_command()`/`parse_command()` разбирают
+команды с кавычками, не ломая обратные слэши Windows; `build_debug_command()`
+собирает `render.py --mode solo --scene … --debug --no-console`;
+`format_response()` переводит ответы `Stream` (`scene`, `clear`, `stats`) в
+строки журнала.
+
 ### `editor.py` — визуальный редактор сцен и префабов
 
 **Зачем:** редактировать JSON-сцены, не запуская игру.
@@ -371,6 +390,12 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 Значения вводятся через запятую, а пустая строка удаляет фильтр из
 `trigger.activates`. Строки «Скрипты», «Спрайт» и «Компоненты» тоже
 открывают окна выбора ассетов.
+
+**Тест сцены** (`action_test`, `_save_and_test`, `_launch_test`) вызывается
+кнопкой «Тест» или `F5`. Документ проверяется и сохраняется, затем
+`build_debug_command()` запускает настоящий `render.py` подпроцессом. Для
+новой сцены сначала запрашивается путь; префаб запустить нельзя. Редактор
+опрашивает `Popen.poll()` в `on_update()` и показывает код завершения.
 
 Служебные режимы: `--smoke` (один кадр), `--screenshot PATH` (кадр в PNG
 внутри `arcade.run()`) и `--self-test` (синтетические клики и клавиши:
@@ -428,7 +453,9 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 `show`, `pshow`, `vshow`, `ishow`, `overlay`, `clear`, `scene`; `_stream_request()`
 для запросов к `Stream`; `_clear_command()` — удаление объектов по
 `class`/`name`/`layer`/`type`; `_scene_command()` — `scene status|reset|load`;
-`console()` — цикл чтения команд.
+`console()` — цикл чтения команд. `_overlay_command()` принимает
+необязательный `output`, поэтому та же логика работает и во внешнем цикле,
+и в мини-консоли окна.
 
 ---
 
@@ -715,6 +742,13 @@ CRC32 сцены и скриптов. При входе клиент и серв
 часы, очередь ввода, reconcile, оси `scripting.network`, `FrameInputSource`,
 `ServerSimulation`, `EngineWorld`, интеграция с `GameServer`, лимит игроков.
 
+### `tests/test_debug_tools.py`
+
+18 тестов мини-консоли и запуска: разбор команд с кавычками, буфер с
+ограничением строк, история и её навигация, прокрутка, очистка, сборка
+`build_debug_command()` с `--debug`/`--no-console`, форматирование ответов
+`scene`/`clear`/`stats`.
+
 ### `tests/test_editor.py`
 
 33 теста модели редактора: загрузка сцен и префабов, подписи объектов,
@@ -751,6 +785,8 @@ CRC32 сцены и скриптов. При входе клиент и серв
 | Разобраться с регистрацией и `render_id` | `stream.py` + `GameObject.register()` |
 | Изменить формат сцены | `scene.py` (`OBJECT_TYPE_RULES`) |
 | Отредактировать сцену визуально | `editor.py`, логика — `editor_model.py` |
+| Запустить сцену из редактора на тест | `editor.py` (`action_test`), `debug_tools.py` (`build_debug_command`) |
+| Дополнить мини-консоль движка | `render.py` (`_debug_execute`), `debug_tools.py` |
 | Ускорить обмен между процессами | `memory_lib.py` |
 | Изменить сетевой протокол | `net/protocol.py`, затем `net/server.py` / `net/client.py` |
 | Починить «дёргание» удалённых объектов | `render.py` (`_position_from_history`, `_interpolate_sprite_positions`), `net/config.py` |

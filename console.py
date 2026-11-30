@@ -257,19 +257,26 @@ def _parse_overlay_color(value):
     raise ValueError("Цвет: cyan, green, red, yellow, white, orange или #RRGGBB")
 
 
-def _overlay_command(args, overlay_settings):
+def _overlay_command(args, overlay_settings, output=None):
+    """Разбирает ``overlay`` и пишет результат в ``output`` или stdout.
+
+    Мини-консоль отладочного режима передаёт сюда свой буфер, поэтому команда
+    не должна печатать напрямую.
+    """
+
+    emit = print if output is None else output
     if overlay_settings is None:
-        print("Настройки overlay недоступны")
+        emit("Настройки overlay недоступны")
         return
     if not args or args[0] in {"help", "?"}:
-        print("overlay [collision] [on|off|toggle|status]")
-        print("overlay collision color <name|#RRGGBB>")
-        print("overlay collision width <1..8>")
-        print("overlay trigger [on|off|toggle|status]")
-        print("overlay trigger color <name|#RRGGBB>")
-        print("overlay trigger width <1..8>")
-        print("overlay info [on|off|toggle|status]")
-        print("overlay info <id|name|coords|scripts|transform> [on|off|toggle]")
+        emit("overlay [collision] [on|off|toggle|status]")
+        emit("overlay collision color <name|#RRGGBB>")
+        emit("overlay collision width <1..8>")
+        emit("overlay trigger [on|off|toggle|status]")
+        emit("overlay trigger color <name|#RRGGBB>")
+        emit("overlay trigger width <1..8>")
+        emit("overlay info [on|off|toggle|status]")
+        emit("overlay info <id|name|coords|scripts|transform> [on|off|toggle]")
         return
     if args[0] == "info" and len(args) > 1 and args[1] in {"on", "off", "toggle"}:
         current = overlay_settings.get("info")["enabled"]
@@ -277,7 +284,7 @@ def _overlay_command(args, overlay_settings):
         overlay_settings.update("info", enabled=enabled)
         for category in ("info_id", "info_name", "info_coords", "info_scripts", "info_transform"):
             overlay_settings.update(category, enabled=enabled)
-        print(f"overlay info: {'on' if enabled else 'off'}")
+        emit(f"overlay info: {'on' if enabled else 'off'}")
         return
     if args[0] == "info" and len(args) > 1:
         category = {"id": "info_id", "name": "info_name", "coords": "info_coords",
@@ -289,7 +296,7 @@ def _overlay_command(args, overlay_settings):
         overlay_settings.update("info", enabled=enabled)
         for category in ("info_id", "info_name", "info_coords", "info_scripts", "info_transform"):
             overlay_settings.update(category, enabled=enabled)
-        print(f"overlay info: {'on' if enabled else 'off'}")
+        emit(f"overlay info: {'on' if enabled else 'off'}")
         return
     if args[0] in {"id", "name", "coords", "scripts", "transform"}:
         args[0] = f"info_{args[0]}"
@@ -299,7 +306,7 @@ def _overlay_command(args, overlay_settings):
         if len(args) == 1:
             for name in overlay_settings.snapshot():
                 state = overlay_settings.get(name)
-                print(f"{name}: {'on' if state['enabled'] else 'off'}")
+                emit(f"{name}: {'on' if state['enabled'] else 'off'}")
             return
         args = ["collision", "status"]
     feature = {
@@ -308,37 +315,37 @@ def _overlay_command(args, overlay_settings):
         "triggers": "trigger", "trigger_zones": "trigger", "zones": "trigger",
     }.get(args[0], args[0])
     if feature not in overlay_settings.snapshot():
-        print(f"Неизвестный overlay: {args[0]}")
+        emit(f"Неизвестный overlay: {args[0]}")
         return
     settings = overlay_settings.get(feature)
     option = args[1] if len(args) > 1 else "toggle"
     if option in {"on", "off", "toggle"}:
         enabled = not settings["enabled"] if option == "toggle" else option == "on"
         overlay_settings.update(feature, enabled=enabled)
-        print(f"overlay {feature}: {'on' if enabled else 'off'}")
+        emit(f"overlay {feature}: {'on' if enabled else 'off'}")
     elif option == "status":
         extra = f", color={settings['color']}, width={settings['width']}" if feature in {"collision", "trigger"} else ""
-        print(f"{feature}: {'on' if settings['enabled'] else 'off'}{extra}")
+        emit(f"{feature}: {'on' if settings['enabled'] else 'off'}{extra}")
     elif option == "color" and len(args) == 3:
         try:
             color = _parse_overlay_color(args[2])
         except ValueError as error:
-            print(error)
+            emit(error)
             return
         overlay_settings.update(feature, color=color)
-        print(f"Цвет overlay {feature}: {args[2]}")
+        emit(f"Цвет overlay {feature}: {args[2]}")
     elif option == "width" and len(args) == 3:
         try:
             width = float(args[2])
             if not 1 <= width <= 8:
                 raise ValueError
         except ValueError:
-            print("Толщина должна быть числом от 1 до 8")
+            emit("Толщина должна быть числом от 1 до 8")
             return
         overlay_settings.update(feature, width=width)
-        print(f"Толщина overlay {feature}: {width:g}")
+        emit(f"Толщина overlay {feature}: {width:g}")
     else:
-        print("Неверные параметры overlay. Введите 'overlay help'.")
+        emit("Неверные параметры overlay. Введите 'overlay help'.")
 
 
 def console(

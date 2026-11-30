@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import math
+import subprocess
 import time
 from pathlib import Path
 
 import arcade
 
 from config import PROJECT_DIR, resolve_project_path
+from debug_tools import build_debug_command
 from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
@@ -80,6 +82,7 @@ SHORTCUTS = [
     ("Ctrl + D", "дублировать"),
     ("Ctrl + Z / Ctrl + Shift + Z", "отмена / повтор"),
     ("Ctrl + S / Ctrl + Shift + S", "сохранить / сохранить как"),
+    ("F5", "сохранить и запустить тест сцены"),
     ("Ctrl + O", "открыть сцену или префаб"),
     ("Ctrl + N", "новая сцена"),
     ("Ctrl + Shift + N", "конструктор нового объекта"),
@@ -205,6 +208,7 @@ class SceneEditor(arcade.Window):
         self._exit_after_draw = False
         self._self_test = False
         self._self_test_result = None
+        self._test_process = None
 
         self._status_text = ""
         self._status_color = COL_MUTED
@@ -646,6 +650,7 @@ class SceneEditor(arcade.Window):
             ("Новая", self.action_new, True),
             ("Открыть", self.action_open, True),
             ("Сохранить", self.action_save, True),
+            ("Тест", self.action_test, self.doc.is_scene),
             ("Создать", self.action_add_object, self.doc.is_scene),
             (
                 "В префаб",
@@ -1891,6 +1896,57 @@ class SceneEditor(arcade.Window):
         self._force_save = False
         self.set_status(f"Сохранено: {self.doc.title}", ok=True)
 
+    def action_test(self):
+        """Сохраняет сцену и запускает её в отладочном режиме движка."""
+
+        if not self.doc.is_scene:
+            self.set_status(
+                "Тест запускается только для сцены, не для префаба",
+                error=True,
+            )
+            return
+        if self.doc.path is None:
+            self._prompt = {
+                "title": "Запустить тест",
+                "hint": "Сцена будет сохранена и открыта в движке с F2/F3.",
+                "buffer": "access/scenes/new_scene.json",
+                "on_submit": self._save_and_test,
+            }
+            return
+        self._save_and_test()
+
+    def _save_and_test(self, path_text=None):
+        path_text = (path_text or "").strip() or None
+        try:
+            target = (
+                self.doc.save(path_text) if path_text
+                else self.doc.save()
+            )
+        except (TypeError, ValueError, OSError) as error:
+            self.set_status(
+                f"Тест не запущен: {error}", error=True, seconds=12.0
+            )
+            return
+        self._force_save = False
+        self._launch_test(target)
+
+    def _launch_test(self, path):
+        try:
+            process = subprocess.Popen(
+                build_debug_command(path),
+                cwd=str(PROJECT_DIR),
+            )
+        except OSError as error:
+            self.set_status(
+                f"Не удалось запустить тест: {error}", error=True, seconds=10.0
+            )
+            return
+        self._test_process = process
+        self.set_status(
+            f"Тест запущен: {self.doc.title} (PID {process.pid})",
+            ok=True, seconds=8.0,
+        )
+
     def action_create_prefab(self):
         if not self.doc.is_scene or len(self.doc.selection) != 1:
             return
@@ -2025,6 +2081,16 @@ class SceneEditor(arcade.Window):
                 self.set_caption(title)
             except Exception:
                 pass
+        if self._test_process is not None:
+            code = self._test_process.poll()
+            if code is not None:
+                self._test_process = None
+                self.set_status(
+                    f"Тест завершён (код {code})",
+                    ok=code == 0,
+                    error=code != 0,
+                    seconds=6.0,
+                )
         self._sync()
 
     def on_mouse_motion(self, x, y, dx, dy):
@@ -2667,6 +2733,8 @@ class SceneEditor(arcade.Window):
             self.action_delete()
         elif key in (arcade.key.F1, arcade.key.SLASH):
             self.action_help()
+        elif key == arcade.key.F5:
+            self.action_test()
         elif key == arcade.key.F:
             self.fit_view()
         elif key == arcade.key.L:

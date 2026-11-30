@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+import math
 import multiprocessing
 import os
 import queue
@@ -17,6 +18,7 @@ import arcade
 import pyglet
 
 import console
+import debug_tools
 import stream
 from audio import AudioManager
 from collision import polygon_bounds, transform_polygon, validate_convex_polygon
@@ -39,6 +41,25 @@ from memory_lib import FieldView, ObjectCache, ValueCache
 
 
 NO_SPRITE = "None"
+
+DEBUG_WINDOW_WIDTH = 1280
+DEBUG_WINDOW_HEIGHT = 720
+DEBUG_FONT = ("Segoe UI", "Arial")
+DEBUG_MOVE_KEYS = frozenset({
+    "W", "A", "S", "D", "LEFT", "RIGHT", "UP", "DOWN",
+})
+DEBUG_CAMERA_SPEED = 420.0
+DEBUG_MIN_ZOOM = 0.02
+DEBUG_MAX_ZOOM = 32.0
+DEBUG_REQUEST_TIMEOUT = 15.0
+DEBUG_COLORS = {
+    "info": (225, 232, 240),
+    "command": (110, 220, 255),
+    "error": (255, 130, 130),
+}
+DEBUG_PANEL = (12, 16, 22, 235)
+DEBUG_MUTED = (150, 163, 176)
+DEBUG_ACCENT = (255, 214, 102)
 
 # Сетевой клиент живёт в процессе рендера: сокет неблокирующий, поэтому
 # приём снапшотов и отправка ввода укладываются в обычный on_update.
@@ -100,6 +121,11 @@ class Game(arcade.Window):
         overlay_settings=None,
         net_client=None,
         net_owner_render_id=0,
+        debug=False,
+        console_out_stream=None,
+        debug_console_open=False,
+        smoke=False,
+        screenshot_path=None,
     ):
         super().__init__(
             width,
@@ -269,7 +295,50 @@ class Game(arcade.Window):
         self.camera = arcade.Camera2D()
         self.gui_camera = arcade.Camera2D()
 
+        # -- отладочный режим ----------------------------------------------
+        # Мини-консоль работает в процессе рендера: команды уходят в Stream
+        # по тому же протоколу, что и у внешней консоли, но ответы читает окно.
+        self.debug = bool(debug)
+        self.console_out_stream = console_out_stream
+        self._debug_console = (
+            debug_tools.DebugConsole() if self.debug else None
+        )
+        self._debug_free_cam = False
+        self._debug_keys = set()
+        self._debug_pan = None
+        self._debug_requests = {}
+        self._debug_poll_elapsed = 0.0
+        self._debug_text_cache = {}
+        # Arcade присылает on_text для обратного апострофа; при открытии
+        # консоли этой же клавишей символ не должен попасть в строку ввода.
+        self._debug_ignore_grave = False
+        if self._debug_console is not None:
+            self._debug_console.write(
+                "Отладка: F2 — свободная камера, F3 — консоль, help — команды"
+            )
+            if debug_console_open:
+                self._debug_console.open = True
+
+        # Служебный режим для CI: даём сцене загрузиться, рисуем отладочный
+        # оверлей и сохраняем кадр средствами самого Arcade.
+        self._debug_smoke = bool(smoke or screenshot_path)
+        self._debug_screenshot_path = screenshot_path
+        self._debug_smoke_ready = False
+        self._debug_smoke_done = False
+        self._debug_smoke_commands = bool(debug_console_open)
+        self._debug_smoke_deadline = (
+            time.monotonic() + 1.5 if self._debug_smoke else 0.0
+        )
+
     def on_update(self, delta_time):
+        if (getattr(self, "_debug_smoke", False)
+                and not getattr(self, "_debug_smoke_ready", False)
+                and time.monotonic() >= self._debug_smoke_deadline):
+            if (getattr(self, "_debug_smoke_commands", False)
+                    and self._debug_console is not None):
+                self._debug_execute("help")
+            self._debug_smoke_ready = True
+
         self._fps_elapsed += delta_time
         if self._fps_elapsed >= 0.25 and delta_time > 0:
             self.fps_text.text = (
@@ -283,39 +352,84 @@ class Game(arcade.Window):
 
         self._render_queue()
         self._read_camera_state()
+        if getattr(self, "debug", False):
+            self._update_debug_camera(delta_time)
         self._flush_mouse_motion()
         self._net_update(delta_time)
+        if getattr(self, "debug", False):
+            self._poll_debug_console(delta_time)
 
 
+
+    @staticmethod
+    def _key_name(key):
+        try:
+            return pyglet.window.key.symbol_string(key).upper().replace('_', '')
+        except ValueError:
+            return str(key)
+
+    def _send_key_event(self, event_type, key_name, modifiers):
+        self.main_in_stream.put({
+            'command': 'input',
+            'type': event_type,
+            'key': key_name,
+            'modifiers': modifiers,
+        })
+
+    def on_text(self, text):
+        console = getattr(self, "_debug_console", None)
+        if console is None or not console.open:
+            self._debug_ignore_grave = False
+            return
+        if getattr(self, "_debug_ignore_grave", False):
+            self._debug_ignore_grave = False
+            if text == "`":
+                return
+        text = "".join(character for character in text if character >= " ")
+        if text:
+            console.insert(text)
 
     def on_key_press(self, key, modifiers):
-        try:
-            key_name = (pyglet.window.key.symbol_string(key).upper().replace('_', ''))
-        except ValueError:
-            key_name = str(key)
+        key_name = self._key_name(key)
+        console = getattr(self, "_debug_console", None)
+
+        if getattr(self, "debug", False):
+            if key == arcade.key.F2:
+                self._debug_toggle_free_camera()
+                return
+            if key in (arcade.key.F3, arcade.key.GRAVE):
+                if key == arcade.key.GRAVE:
+                    self._debug_ignore_grave = True
+                self._debug_toggle_console()
+                return
+            if console is not None and console.open:
+                self._debug_console_key(key, modifiers)
+                return
+            if (getattr(self, "_debug_free_cam", False)
+                    and key_name in DEBUG_MOVE_KEYS):
+                self._debug_keys.add(key_name)
+                return
 
         self._net_pressed().add(key_name)
-        self.main_in_stream.put({
-            'command': 'input',
-            'type': 'key_down',
-            'key': key_name,
-            'modifiers': modifiers,
-        })
+        self._send_key_event('key_down', key_name, modifiers)
 
     def on_key_release(self, key, modifiers):
-
-        try:
-            key_name = (pyglet.window.key.symbol_string(key).upper().replace('_', ''))
-        except ValueError:
-            key_name = str(key)
+        key_name = self._key_name(key)
+        console = getattr(self, "_debug_console", None)
+        if getattr(self, "debug", False):
+            if key in (arcade.key.F2, arcade.key.F3, arcade.key.GRAVE):
+                return
+            if key_name in getattr(self, "_debug_keys", ()):
+                self._debug_keys.discard(key_name)
+                return
+            if console is not None and console.open:
+                return
+            if (getattr(self, "_debug_free_cam", False)
+                    and key_name in DEBUG_MOVE_KEYS):
+                return
 
         self._net_pressed().discard(key_name)
-        self.main_in_stream.put({
-            'command': 'input',
-            'type': 'key_up',
-            'key': key_name,
-            'modifiers': modifiers,
-        })
+        self._send_key_event('key_up', key_name, modifiers)
 
     @staticmethod
     def _mouse_button_name(button):
@@ -682,6 +796,18 @@ class Game(arcade.Window):
         self._send_mouse_event("mouse_move", x, y, dx=dx, dy=dy)
 
     def on_mouse_press(self, x, y, button, modifiers):
+        debug = getattr(self, "debug", False)
+        console = getattr(self, "_debug_console", None)
+        if debug and console is not None and console.open:
+            return
+        if (debug and getattr(self, "_debug_free_cam", False)
+                and button in (
+                    arcade.MOUSE_BUTTON_MIDDLE, arcade.MOUSE_BUTTON_RIGHT,
+                )):
+            position = self.camera.position
+            self._debug_pan = (x, y, position[0], position[1])
+            return
+
         # Сохраняем порядок входа/выхода перед кликом в той же позиции.
         self._flush_mouse_motion()
         self._send_mouse_event("mouse_down", x, y, button)
@@ -695,18 +821,57 @@ class Game(arcade.Window):
                 del self._net_pending_clicks[:-8]
 
     def on_mouse_release(self, x, y, button, modifiers):
+        debug = getattr(self, "debug", False)
+        if (debug and getattr(self, "_debug_pan", None) is not None
+                and button in (
+                    arcade.MOUSE_BUTTON_MIDDLE, arcade.MOUSE_BUTTON_RIGHT,
+                )):
+            self._debug_pan = None
+            return
+        console = getattr(self, "_debug_console", None)
+        if debug and console is not None and console.open:
+            return
         self._flush_mouse_motion()
         self._send_mouse_event("mouse_up", x, y, button)
         if getattr(self, "net_client", None) is not None:
             self._net_buttons &= ~(int(button) & 0xFF)
 
     def on_mouse_motion(self, x, y, dx, dy):
+        console = getattr(self, "_debug_console", None)
+        if getattr(self, "debug", False) and console is not None and console.open:
+            return
         self._queue_mouse_motion(x, y, dx, dy)
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
+        pan = getattr(self, "_debug_pan", None)
+        if getattr(self, "debug", False) and pan is not None:
+            start_x, start_y, camera_x, camera_y = pan
+            zoom = max(DEBUG_MIN_ZOOM, float(self.camera.zoom))
+            self.camera.position = (
+                camera_x - (x - start_x) / zoom,
+                camera_y - (y - start_y) / zoom,
+            )
+            return
+        console = getattr(self, "_debug_console", None)
+        if getattr(self, "debug", False) and console is not None and console.open:
+            return
         self._queue_mouse_motion(x, y, dx, dy)
 
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        debug = getattr(self, "debug", False)
+        console = getattr(self, "_debug_console", None)
+        if debug and console is not None and console.open:
+            if scroll_y:
+                amount = int(scroll_y * 3) or (1 if scroll_y > 0 else -1)
+                console.scroll_by(amount)
+            return
+        if debug and getattr(self, "_debug_free_cam", False):
+            if scroll_y:
+                zoom = float(self.camera.zoom) * (1.1 ** scroll_y)
+                self.camera.zoom = max(
+                    DEBUG_MIN_ZOOM, min(DEBUG_MAX_ZOOM, zoom)
+                )
+            return
         self._flush_mouse_motion()
         self._send_mouse_event("mouse_scroll", x, y, scroll_x=scroll_x, scroll_y=scroll_y)
 
@@ -818,6 +983,8 @@ class Game(arcade.Window):
         self._sort_render_layers()
 
     def _read_camera_state(self):
+        if getattr(self, "_debug_free_cam", False):
+            return
         self._camera_target_id = self.camera_target_cache.get()
         scale = max(0.01, self.camera_scale_cache.get())
         if self.camera.zoom != scale:
@@ -1031,6 +1198,8 @@ class Game(arcade.Window):
                 )
 
     def _track_camera_target(self, render_tick):
+        if getattr(self, "_debug_free_cam", False):
+            return
         # Отслеживаемый объект могли удалить без обновления рендерера
         # (например, пока обрабатывалась очередь рендера). Не держим
         # камеру на устаревшем render id.
@@ -1052,6 +1221,442 @@ class Game(arcade.Window):
                     if dx or dy:
                         position = (position[0] + dx, position[1] + dy)
                 self.camera.position = position
+
+    # -- отладочный режим --------------------------------------------------
+
+    def _debug_write(self, text, kind="info"):
+        console = getattr(self, "_debug_console", None)
+        if console is not None:
+            console.write(text, kind)
+
+    def _debug_text(
+        self, value, x, y, color, size,
+        anchor_x="left", anchor_y="top", bold=False,
+    ):
+        """Рисует строку через кэш ``arcade.Text``.
+
+        ``draw_text`` создаёт текстовый объект на каждый вызов; для журнала,
+        который перерисовывается каждый кадр, это заметно дороже.
+        """
+
+        cache = getattr(self, "_debug_text_cache", None)
+        if cache is None:
+            cache = {}
+            self._debug_text_cache = cache
+        key = (value, color, size, anchor_x, anchor_y, bold)
+        cached = cache.get(key)
+        if cached is None:
+            if len(cache) > 400:
+                cache.clear()
+            cached = arcade.Text(
+                value, x, y, color=color, font_size=size,
+                font_name=DEBUG_FONT, anchor_x=anchor_x,
+                anchor_y=anchor_y, bold=bold,
+            )
+            cache[key] = cached
+        else:
+            cached.x = x
+            cached.y = y
+        cached.draw()
+
+    def _release_forwarded_keys(self):
+        """Отпускает клавиши, которые уже ушли скриптам.
+
+        Иначе после открытия консоли или включения свободной камеры игра
+        продолжит считать, что удерживаемая клавиша ещё нажата.
+        """
+
+        pressed = getattr(self, "_net_pressed_keys", None)
+        if not pressed:
+            return
+        stream = getattr(self, "main_in_stream", None)
+        if stream is not None:
+            for name in list(pressed):
+                stream.put({
+                    'command': 'input',
+                    'type': 'key_up',
+                    'key': name,
+                    'modifiers': 0,
+                })
+        pressed.clear()
+
+    def _debug_toggle_free_camera(self, enabled=None):
+        console = getattr(self, "_debug_console", None)
+        if console is None:
+            return
+        current = bool(getattr(self, "_debug_free_cam", False))
+        new_state = (not current) if enabled is None else bool(enabled)
+        if new_state == current:
+            return
+
+        if new_state:
+            # Клавиши движения, которые были зажаты до переключения, теперь
+            # принадлежат камере, а не скриптам.
+            for name in list(self._net_pressed()):
+                if name in DEBUG_MOVE_KEYS:
+                    self._debug_keys.add(name)
+            self._release_forwarded_keys()
+        else:
+            # Возвращаем игре физически зажатые клавиши движения.
+            for name in sorted(self._debug_keys):
+                self._net_pressed().add(name)
+                self._send_key_event('key_down', name, 0)
+            self._debug_keys.clear()
+
+        self._debug_free_cam = new_state
+        self._debug_pan = None
+        self._debug_write(
+            f"Свободная камера: {'вкл' if new_state else 'выкл'} (F2)"
+        )
+
+    def _debug_toggle_console(self):
+        console = getattr(self, "_debug_console", None)
+        if console is None:
+            return
+        if console.open:
+            console.open = False
+            console.scroll = 0
+            return
+        console.open = True
+        self._debug_keys.clear()
+        self._debug_pan = None
+        self._release_forwarded_keys()
+
+    def _debug_console_key(self, key, modifiers):
+        console = getattr(self, "_debug_console", None)
+        if console is None:
+            return
+        if key == arcade.key.ESCAPE:
+            console.open = False
+            console.scroll = 0
+        elif key == arcade.key.ENTER:
+            text = console.submit()
+            if text:
+                self._debug_execute(text)
+        elif key == arcade.key.BACKSPACE:
+            console.backspace()
+        elif key == arcade.key.UP:
+            console.history_previous()
+        elif key == arcade.key.DOWN:
+            console.history_next()
+        elif key == arcade.key.PAGEUP:
+            console.scroll_by(5)
+        elif key == arcade.key.PAGEDOWN:
+            console.scroll_by(-5)
+        elif key == arcade.key.HOME:
+            console.scroll_by(len(console.lines))
+        elif key == arcade.key.END:
+            console.scroll_by(-len(console.lines))
+        elif key == arcade.key.L and modifiers & arcade.key.MOD_CTRL:
+            console.clear()
+
+    def _update_debug_camera(self, delta_time):
+        if not getattr(self, "_debug_free_cam", False):
+            return
+        keys = getattr(self, "_debug_keys", ())
+        if not keys:
+            return
+        horizontal = int("D" in keys or "RIGHT" in keys) - int(
+            "A" in keys or "LEFT" in keys
+        )
+        vertical = int("W" in keys or "UP" in keys) - int(
+            "S" in keys or "DOWN" in keys
+        )
+        if not horizontal and not vertical:
+            return
+        length = math.hypot(horizontal, vertical)
+        zoom = max(DEBUG_MIN_ZOOM, float(self.camera.zoom))
+        distance = DEBUG_CAMERA_SPEED * min(delta_time, 0.1) / zoom
+        x, y = self.camera.position
+        self.camera.position = (
+            x + horizontal / length * distance,
+            y + vertical / length * distance,
+        )
+
+    def _debug_camera_status(self):
+        x, y = self.camera.position
+        mode = (
+            "свободная" if getattr(self, "_debug_free_cam", False)
+            else "слежение"
+        )
+        return (
+            f"Камера: x={x:.2f}, y={y:.2f}, "
+            f"zoom={float(self.camera.zoom):.3f} ({mode})"
+        )
+
+    def _debug_apply_zoom(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            self._debug_write("Масштаб должен быть числом", "error")
+            return
+        if not math.isfinite(value) or value <= 0:
+            self._debug_write("Масштаб должен быть положительным числом", "error")
+            return
+        if not getattr(self, "_debug_free_cam", False):
+            self._debug_toggle_free_camera(True)
+        self.camera.zoom = max(DEBUG_MIN_ZOOM, min(DEBUG_MAX_ZOOM, value))
+        self._debug_write(
+            f"Масштаб: {float(self.camera.zoom):.3f} "
+            "(дальше — колесом или zoom)"
+        )
+
+    def _debug_zoom_command(self, args):
+        if not args or args[0].lower() in {"status", "?"}:
+            self._debug_write(
+                f"Масштаб: {float(self.camera.zoom):.3f} "
+                f"({DEBUG_MIN_ZOOM:g}..{DEBUG_MAX_ZOOM:g})"
+            )
+            return
+        option = args[0].lower()
+        current = float(self.camera.zoom)
+        if option == "in":
+            self._debug_apply_zoom(current * 1.25)
+        elif option == "out":
+            self._debug_apply_zoom(current / 1.25)
+        else:
+            self._debug_apply_zoom(option)
+
+    def _debug_camera_command(self, args):
+        if not args or args[0].lower() in {"status", "?"}:
+            self._debug_write(self._debug_camera_status())
+            return
+        option = args[0].lower()
+        if option == "follow":
+            self._debug_toggle_free_camera(False)
+            self._debug_write("Камера снова следит за целью")
+            return
+        if option == "reset":
+            if not getattr(self, "_debug_free_cam", False):
+                self._debug_toggle_free_camera(True)
+            self.camera.position = (0.0, 0.0)
+            self._debug_write(self._debug_camera_status())
+            return
+        if len(args) < 2:
+            self._debug_write(
+                "Использование: camera <x> <y> | camera follow | camera status",
+                "error",
+            )
+            return
+        try:
+            x = float(args[0])
+            y = float(args[1])
+        except ValueError:
+            self._debug_write("Координаты камеры должны быть числами", "error")
+            return
+        if not math.isfinite(x) or not math.isfinite(y):
+            self._debug_write("Координаты камеры должны быть конечными", "error")
+            return
+        if not getattr(self, "_debug_free_cam", False):
+            self._debug_toggle_free_camera(True)
+        self.camera.position = (x, y)
+        self._debug_write(self._debug_camera_status())
+
+    def _debug_send(self, command, payload=None, detail=None):
+        stream = getattr(self, "main_in_stream", None)
+        out_stream = getattr(self, "console_out_stream", None)
+        if stream is None or out_stream is None:
+            self._debug_write("Очередь команд движка недоступна", "error")
+            return
+        request_id = f"debug:{command}:{time.monotonic_ns()}"
+        message = {
+            "command": command,
+            "request_id": request_id,
+            "reply": "console",
+        }
+        if payload:
+            message.update(payload)
+        self._debug_requests[request_id] = {
+            "kind": command,
+            "detail": dict(detail or {}),
+            "sent": time.monotonic(),
+        }
+        try:
+            stream.put(message)
+        except Exception as error:
+            self._debug_requests.pop(request_id, None)
+            self._debug_write(f"Не удалось отправить {command}: {error}", "error")
+
+    def _poll_debug_console(self, delta_time):
+        console = getattr(self, "_debug_console", None)
+        if console is None:
+            return
+        self._debug_poll_elapsed += delta_time
+        if self._debug_poll_elapsed < 0.05:
+            return
+        self._debug_poll_elapsed = 0.0
+
+        out_stream = getattr(self, "console_out_stream", None)
+        if out_stream is not None:
+            while True:
+                try:
+                    message = out_stream.get_nowait()
+                except queue.Empty:
+                    break
+                except (EOFError, BrokenPipeError, OSError):
+                    break
+                if not isinstance(message, dict):
+                    continue
+                for request_id, payload in message.items():
+                    info = self._debug_requests.pop(request_id, None)
+                    if info is None:
+                        continue
+                    text = debug_tools.format_response(
+                        info["kind"], payload, info.get("detail")
+                    )
+                    kind = (
+                        "error"
+                        if isinstance(payload, dict) and "error" in payload
+                        else "info"
+                    )
+                    self._debug_write(text, kind)
+
+        now = time.monotonic()
+        for request_id, info in list(self._debug_requests.items()):
+            if now - info["sent"] <= DEBUG_REQUEST_TIMEOUT:
+                continue
+            self._debug_requests.pop(request_id, None)
+            self._debug_write(
+                f"Stream не ответил на команду {info['kind']}", "error"
+            )
+
+    def _debug_help(self):
+        self._debug_write(
+            "Команды отладочной консоли:\n"
+            "  help — эта справка\n"
+            "  freecam [on|off|toggle|status] — свободная камера (F2)\n"
+            "  camera [x y | follow | reset | status] — камера\n"
+            "  zoom [value|in|out|status] — масштаб\n"
+            "  scene status|reset|load <path> — управление сценой\n"
+            "  overlay ... — оверлеи (overlay help)\n"
+            "  clear <class|name|type|layer> <value> — удалить объекты\n"
+            "  clear — очистить этот журнал\n"
+            "  stats | show — объекты и отрисовка\n"
+            "  quit — закрыть окно"
+        )
+
+    def _debug_scene_command(self, args):
+        if not args or args[0].lower() in {"help", "?"}:
+            self._debug_write(
+                "Использование: scene status | scene reset | "
+                "scene load <path>"
+            )
+            return
+        action = args[0].lower()
+        if action == "status":
+            self._debug_send(
+                "scene", {"action": "status"}, {"action": "status"}
+            )
+            return
+        if action == "reset":
+            self._debug_send(
+                "scene", {"action": "reset"}, {"action": "reset"}
+            )
+            return
+        if action in {"load", "switch"}:
+            if len(args) < 2:
+                self._debug_write(
+                    "Использование: scene load <path>", "error"
+                )
+                return
+            path = " ".join(args[1:])
+            self._debug_send(
+                "scene", {"action": "load", "path": path},
+                {"action": "load", "path": path},
+            )
+            return
+        self._debug_write(
+            "Использование: scene status | scene reset | scene load <path>",
+            "error",
+        )
+
+    def _debug_clear_command(self, args):
+        debug_console = getattr(self, "_debug_console", None)
+        if not args or args[0].lower() in {"console", "log"}:
+            if debug_console is not None:
+                debug_console.clear()
+            return
+        # Имена и классы чувствительны к регистру, поэтому значение не
+        # нормализуем: в Stream уходит исходная строка.
+        field = console._CLEAR_SELECTORS.get(args[0].lower())
+        if field is None or len(args) < 2:
+            self._debug_write(
+                "Использование: clear <class|layer|name|type> <value>",
+                "error",
+            )
+            return
+        raw_value = " ".join(args[1:])
+        if field == "layer":
+            try:
+                value = float(raw_value)
+            except ValueError:
+                self._debug_write(
+                    f"Слой должен быть числом: {raw_value!r}", "error"
+                )
+                return
+            if not math.isfinite(value):
+                self._debug_write(
+                    f"Слой должен быть конечным числом: {raw_value!r}",
+                    "error",
+                )
+                return
+        else:
+            value = raw_value
+        self._debug_send(
+            "clear",
+            {"field": field, "value": value},
+            {"field": field, "value": raw_value},
+        )
+
+    def _debug_execute(self, text):
+        command, args = debug_tools.parse_command(text)
+        if not command:
+            return
+        if command in {"help", "?"}:
+            self._debug_help()
+        elif command in {"freecam", "camera_free"}:
+            option = args[0].lower() if args else "toggle"
+            if option in {"on", "off", "toggle"}:
+                enabled = (
+                    None if option == "toggle" else option == "on"
+                )
+                self._debug_toggle_free_camera(enabled)
+            elif option in {"status", "?"}:
+                self._debug_write(
+                    "Свободная камера: "
+                    f"{'вкл' if self._debug_free_cam else 'выкл'}"
+                )
+            else:
+                self._debug_write(
+                    "Использование: freecam [on|off|toggle|status]", "error"
+                )
+        elif command == "camera":
+            self._debug_camera_command(args)
+        elif command == "zoom":
+            self._debug_zoom_command(args)
+        elif command == "scene":
+            self._debug_scene_command(args)
+        elif command == "overlay":
+            console._overlay_command(
+                [str(arg) for arg in args],
+                getattr(self, "overlay_settings", None),
+                output=self._debug_write,
+            )
+        elif command == "clear":
+            self._debug_clear_command(args)
+        elif command == "cls":
+            debug_console = getattr(self, "_debug_console", None)
+            if debug_console is not None:
+                debug_console.clear()
+        elif command in {"stats", "show"}:
+            self._debug_send("stats")
+        elif command in {"quit", "exit"}:
+            self._debug_write("Закрываю окно")
+            self.close()
+        else:
+            self._debug_write(
+                f"Неизвестная команда: {command}. Введите 'help'.", "error"
+            )
 
     def _update_audio_listener(self):
         """Синхронизирует слушателя звука с камерой текущего клиента."""
@@ -1641,6 +2246,85 @@ class Game(arcade.Window):
         sprite.angle = world_data['rotation']
         sprite.alpha = int(world_data['alpha'] * 255)
 
+    def _draw_debug_overlay(self):
+        console = getattr(self, "_debug_console", None)
+        if console is None:
+            return
+        width, height = self.width, self.height
+        self.gui_camera.use()
+
+        if console.open:
+            panel_height = min(320.0, max(180.0, height * 0.45))
+            left = 10.0
+            bottom = 10.0
+            panel_width = max(100.0, width - 20.0)
+            arcade.draw_lbwh_rectangle_filled(
+                left, bottom, panel_width, panel_height, DEBUG_PANEL
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                left, bottom, panel_width, panel_height,
+                (80, 100, 120, 220), 1,
+            )
+
+            scroll = (
+                f" · прокрутка {console.scroll}" if console.scroll else ""
+            )
+            self._debug_text(
+                f"КОНСОЛЬ · {len(console.lines)} строк{scroll}",
+                left + 12, bottom + panel_height - 14,
+                DEBUG_MUTED, 11, anchor_y="top", bold=True,
+            )
+
+            line_height = 17.0
+            footer = 30.0
+            header = 26.0
+            visible = max(
+                1, int((panel_height - header - footer) / line_height)
+            )
+            y = bottom + panel_height - header
+            for kind, text in console.tail(visible):
+                self._debug_text(
+                    text, left + 12, y,
+                    DEBUG_COLORS.get(kind, DEBUG_COLORS["info"]),
+                    11, anchor_y="top",
+                )
+                y -= line_height
+
+            arcade.draw_lbwh_rectangle_filled(
+                left + 8, bottom + 20, panel_width - 16, 26,
+                (24, 30, 39, 255),
+            )
+            max_characters = max(8, int((panel_width - 40) / (12 * 0.56)))
+            input_text = console.input
+            if len(input_text) > max_characters:
+                input_text = input_text[-max_characters:]
+            self._debug_text(
+                "> " + input_text + "▏",
+                left + 14, bottom + 33, (255, 255, 255), 12,
+                anchor_y="center",
+            )
+            self._debug_text(
+                "Enter — выполнить · ↑/↓ — история · "
+                "PgUp/PgDn — журнал · Esc — закрыть",
+                left + 12, bottom + 7, DEBUG_MUTED, 9,
+            )
+        else:
+            hint = "F2 — свободная камера · F3 — консоль"
+            hint_width = len(hint) * 5.9 + 16
+            arcade.draw_lbwh_rectangle_filled(
+                8, 8, hint_width, 20, (12, 16, 22, 190)
+            )
+            self._debug_text(
+                hint, 16, 13, DEBUG_MUTED, 10, anchor_y="bottom",
+            )
+
+        if getattr(self, "_debug_free_cam", False):
+            self._debug_text(
+                "СВОБОДНАЯ КАМЕРА · WASD/стрелки · колесо · СКМ/ПКМ",
+                width - 10, height - 28, DEBUG_ACCENT, 11,
+                anchor_x="right", anchor_y="center", bold=True,
+            )
+
     def on_draw(self):
         self.clear()
 
@@ -1660,6 +2344,20 @@ class Game(arcade.Window):
         self.fps_text.draw()
         if getattr(self, "net_client", None) is not None:
             self.net_text.draw()
+        if getattr(self, "debug", False):
+            self._draw_debug_overlay()
+
+        if (getattr(self, "_debug_smoke_ready", False)
+                and not getattr(self, "_debug_smoke_done", False)):
+            self._debug_smoke_done = True
+            screenshot_path = getattr(self, "_debug_screenshot_path", None)
+            if screenshot_path:
+                target = Path(screenshot_path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                arcade.get_image().save(target)
+                print(f"render: снимок сохранён в {target}", flush=True)
+            print("render: smoke ok", flush=True)
+            arcade.exit()
 
     # -- сетевой клиент ---------------------------------------------------
 
@@ -2446,6 +3144,23 @@ def main(argv=None):
     parser.add_argument("--token", default="")
     parser.add_argument("--scene", default=None,
                         help="файл сцены (по умолчанию PYENGINE_SCENE)")
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="свободная камера, мини-консоль и увеличенное окно",
+    )
+    parser.add_argument(
+        "--no-console", action="store_true",
+        help="не запускать внешний консольный поток",
+    )
+    parser.add_argument(
+        "--smoke", action="store_true", help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--screenshot", default=None, help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--debug-console", action="store_true", help=argparse.SUPPRESS,
+    )
     parser.add_argument("--max-players", type=int, default=8)
     parser.add_argument("--anticheat", choices=("log", "kick"), default="log")
     parser.add_argument(
@@ -2688,21 +3403,24 @@ def main(argv=None):
     )
     logic_process.start()
 
-    threading.Thread(
-        target=console.console,
-        args=(
-            render_in_stream,
-            input_cache,
-            proccess_status_info,
-            visual_cache,
-            id_cache,
-            overlay_settings,
-            main_in_stream,
-            console_out_stream,
-            net_client,
-        ),
-        daemon=True,
-    ).start()
+    # В отладочном режиме команды принимает мини-консоль окна.  Второй
+    # читатель той же очереди ответов мог бы забрать чужие reply.
+    if not args.no_console and not args.debug:
+        threading.Thread(
+            target=console.console,
+            args=(
+                render_in_stream,
+                input_cache,
+                proccess_status_info,
+                visual_cache,
+                id_cache,
+                overlay_settings,
+                main_in_stream,
+                console_out_stream,
+                net_client,
+            ),
+            daemon=True,
+        ).start()
 
     tact_time = FIXED_DT
     game_clock_origin = time.monotonic()
@@ -2719,6 +3437,8 @@ def main(argv=None):
     )
     tact_thread.start()
 
+    debug_width = DEBUG_WINDOW_WIDTH if args.debug else 400
+    debug_height = DEBUG_WINDOW_HEIGHT if args.debug else 400
     try:
         Game([
             render_in_stream,
@@ -2729,11 +3449,17 @@ def main(argv=None):
             camera_scale_cache,
             raw_motion_cache,
         ], FieldView(raw_engine_state, "time"),
-            width=400, height=400, clock_origin=game_clock_origin,
+            width=debug_width, height=debug_height,
+            clock_origin=game_clock_origin,
             tick_cache=FieldView(raw_engine_state, "tick"),
             overlay_settings=overlay_settings,
             net_client=net_client,
-            net_owner_render_id=net_owner_render_id)
+            net_owner_render_id=net_owner_render_id,
+            debug=args.debug,
+            console_out_stream=console_out_stream,
+            debug_console_open=args.debug_console,
+            smoke=args.smoke,
+            screenshot_path=args.screenshot)
         arcade.run()
 
     finally:

@@ -1,0 +1,213 @@
+"""Состояние отладочной мини-консоли и запуск сцены на тест.
+
+Модуль намеренно не импортирует Arcade: буфер команд, история ввода и сборка
+команды запуска проверяются обычными юнит-тестами.  Окно ``render.Game``
+использует ``DebugConsole`` для ввода и отрисовки, а редактор —
+``build_debug_command()`` для запуска настоящего движка подпроцессом.
+"""
+
+from __future__ import annotations
+
+import sys
+from collections import deque
+from pathlib import Path
+
+
+DEFAULT_MAX_LINES = 200
+DEFAULT_MAX_HISTORY = 100
+
+
+def split_command(text):
+    """Разбивает строку команды на токены с поддержкой кавычек.
+
+    Обычный ``str.split()`` не позволяет передать путь с пробелами, а
+    ``shlex`` на Windows трактует обратные слэши как escape-символы.  Здесь
+    достаточно простого парсера: кавычки убираются, всё остальное остаётся
+    как есть.
+    """
+
+    parts = []
+    current = []
+    quote = None
+    for character in str(text):
+        if quote is not None:
+            if character == quote:
+                quote = None
+            else:
+                current.append(character)
+            continue
+        if character in {'"', "'"}:
+            quote = character
+        elif character.isspace():
+            if current:
+                parts.append("".join(current))
+                current = []
+        else:
+            current.append(character)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def parse_command(text):
+    """Возвращает ``(команда, аргументы)``; команда приводится к нижнему регистру."""
+
+    parts = split_command(text)
+    if not parts:
+        return "", []
+    return parts[0].lower(), parts[1:]
+
+
+class DebugConsole:
+    """Буфер мини-консоли, строка ввода и история команд.
+
+    ``open`` хранит видимость панели, ``lines`` — пары ``(вид, текст)``.
+    Виды используются только для цвета: ``info``, ``command``, ``error``.
+    """
+
+    def __init__(self, max_lines=DEFAULT_MAX_LINES, max_history=DEFAULT_MAX_HISTORY):
+        self.max_lines = max(1, int(max_lines))
+        self.max_history = max(1, int(max_history))
+        self.open = False
+        self.input = ""
+        self.lines = deque(maxlen=self.max_lines)
+        self.history = []
+        self.scroll = 0
+        self._history_index = None
+
+    def write(self, text, kind="info"):
+        """Добавляет одну или несколько строк в журнал."""
+
+        lines = str(text).splitlines() or [""]
+        for line in lines:
+            self.lines.append((kind, line))
+
+    def clear(self):
+        self.lines.clear()
+        self.scroll = 0
+
+    def toggle(self):
+        self.open = not self.open
+        if not self.open:
+            self.scroll = 0
+        return self.open
+
+    def insert(self, text):
+        self.input += str(text)
+        self._history_index = None
+
+    def backspace(self):
+        self.input = self.input[:-1]
+        self._history_index = None
+
+    def submit(self):
+        """Фиксирует введённую строку и возвращает её для выполнения."""
+
+        text = self.input.strip()
+        self.input = ""
+        self.scroll = 0
+        self._history_index = None
+        if not text:
+            return None
+        if not self.history or self.history[-1] != text:
+            self.history.append(text)
+            if len(self.history) > self.max_history:
+                del self.history[0]
+        self.write("> " + text, "command")
+        return text
+
+    def history_previous(self):
+        if not self.history:
+            return
+        if self._history_index is None:
+            self._history_index = len(self.history)
+        if self._history_index > 0:
+            self._history_index -= 1
+            self.input = self.history[self._history_index]
+
+    def history_next(self):
+        if self._history_index is None:
+            return
+        if self._history_index < len(self.history) - 1:
+            self._history_index += 1
+            self.input = self.history[self._history_index]
+        else:
+            self._history_index = None
+            self.input = ""
+
+    def scroll_by(self, amount):
+        """Прокручивает журнал вверх (положительное число) или вниз."""
+
+        maximum = max(0, len(self.lines) - 1)
+        self.scroll = max(0, min(maximum, self.scroll + int(amount)))
+
+    def tail(self, count):
+        """Возвращает ``count`` строк с учётом прокрутки, старые сверху."""
+
+        count = max(0, int(count))
+        if not count:
+            return []
+        end = len(self.lines) - self.scroll
+        if end <= 0:
+            return []
+        start = max(0, end - count)
+        return list(self.lines)[start:end]
+
+
+def build_debug_command(scene_path, python_executable=None):
+    """Собирает команду запуска сцены в отладочном режиме движка."""
+
+    path = Path(scene_path)
+    if not path.is_absolute():
+        path = path.resolve()
+    executable = str(python_executable or sys.executable)
+    render_script = Path(__file__).resolve().with_name("render.py")
+    return [
+        executable,
+        str(render_script),
+        "--mode", "solo",
+        "--scene", str(path),
+        "--debug",
+        "--no-console",
+    ]
+
+
+def format_response(kind, payload, detail=None):
+    """Форматирует ответ ``Stream`` для журнала мини-консоли."""
+
+    detail = detail or {}
+    if not isinstance(payload, dict):
+        return str(payload)
+    if "error" in payload:
+        return f"Ошибка {kind}: {payload['error']}"
+
+    if kind == "stats":
+        return (
+            f"Объектов: {payload.get('objects', 0)}, "
+            f"отрисовано: {payload.get('rendered', 0)}"
+        )
+
+    if kind == "clear":
+        value = detail.get("value", "?")
+        field = detail.get("field", "?")
+        return (
+            f"clear {field} {value}: удалено объектов — "
+            f"{payload.get('removed', 0)}"
+        )
+
+    if kind == "scene":
+        action = str(detail.get("action") or "status").lower()
+        if action == "status":
+            pending = " (выполняется смена)" if payload.get("pending") else ""
+            return (
+                f"Сцена: {payload.get('scene', '?')}, "
+                f"объектов: {payload.get('objects', 0)}, "
+                f"поколение: {payload.get('epoch', 0)}, "
+                f"режим: {payload.get('mode', '?')}{pending}"
+            )
+        return (
+            f"Сцена загружена: {payload.get('scene', '?')}, "
+            f"объектов: {payload.get('objects', 0)}"
+        )
+
+    return str(payload)
