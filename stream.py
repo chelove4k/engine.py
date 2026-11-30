@@ -27,6 +27,7 @@ from scene import (
     custom_component_names,
     validate_cache_string,
     validate_object_data,
+    validate_scene_hierarchy,
 )
 import scripter_runner
 from memory_lib import FieldView, ObjectCache, ValueCache
@@ -422,6 +423,7 @@ class Stream:
                 objects.append(GameObject(data, deps=dependencies))
             except Exception as error:
                 self.print(f"Объект #{index} не загружен: {error}")
+        validate_scene_hierarchy([obj.dict_data for obj in objects])
         return objects
 
     def __scene_command(self, data):

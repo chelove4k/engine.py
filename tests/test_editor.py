@@ -20,7 +20,7 @@ from editor_model import (
     scan_access_assets,
 )
 from prefabs import resolve_prefab
-from scene import validate_object_data
+from scene import validate_object_data, validate_scene_hierarchy
 
 
 class EditorTestCase(unittest.TestCase):
@@ -600,6 +600,88 @@ class EditorDocumentTests(EditorTestCase):
 
         self.assertEqual(document.unique_name("object"), "object_3")
         self.assertEqual(document.unique_name("other"), "other")
+
+    def test_parent_hierarchy_rows_and_group_drag(self):
+        document = self.load_scene([
+            make_object("static_object", "root", "Root", 0, 0),
+            make_object("static_object", "child", "Child", 10, 0),
+            make_object("static_object", "other", "Other", 20, 0),
+        ])
+
+        self.assertTrue(document.set_parent(1, 0))
+        self.assertEqual(document.parent_name(1), "root")
+        self.assertEqual(document.parent_index(1), 0)
+        self.assertEqual(document.children(0), [1])
+        self.assertEqual(document.descendants(0), [1])
+        self.assertEqual(document.hierarchy_rows(), [(0, 0), (1, 1), (2, 0)])
+        self.assertEqual(document.drag_indices([0]), [0, 1])
+        self.assertEqual(document.validate(), [])
+
+    def test_parent_rejects_cycle_and_missing_name(self):
+        document = self.load_scene([
+            make_object("static_object", "root", "Root"),
+            make_object("static_object", "child", "Child"),
+        ])
+        document.set_parent(1, 0)
+
+        with self.assertRaises(ValueError):
+            document.set_parent(0, 1)
+        with self.assertRaises(ValueError):
+            document.set_parent(0, 0)
+        with self.assertRaises(ValueError):
+            document.set_parent_name(0, "missing")
+
+        self.assertEqual(document.parent_name(0), None)
+
+    def test_delete_removes_descendants(self):
+        document = self.load_scene([
+            make_object("static_object", "root", "Root"),
+            make_object("static_object", "child", "Child"),
+            make_object("static_object", "other", "Other"),
+        ])
+        document.set_parent(1, 0)
+
+        self.assertEqual(document.delete([0]), 2)
+        self.assertEqual(document.object_count(), 1)
+        self.assertEqual(document.label(0), "other")
+
+    def test_duplicate_subtree_remaps_parent(self):
+        document = self.load_scene([
+            make_object("static_object", "root", "Root"),
+            make_object("static_object", "child", "Child"),
+            make_object("static_object", "other", "Other"),
+        ])
+        document.set_parent(1, 0)
+
+        created = document.duplicate([0])
+
+        self.assertEqual(created, [2, 3])
+        self.assertEqual(document.label(2), "root_copy")
+        self.assertEqual(document.label(3), "child_copy")
+        self.assertEqual(document.parent_name(3), "root_copy")
+        self.assertEqual(document.parent_name(2), None)
+        self.assertEqual(document.object_count(), 5)
+
+    def test_validate_reports_broken_parent_link(self):
+        broken = make_object("static_object", "child", "Child")
+        broken["parent"] = "missing"
+        document = EditorDocument(None, [
+            make_object("static_object", "root", "Root"),
+            broken,
+        ])
+
+        errors = document.validate()
+
+        self.assertTrue(any("не найден" in error for error in errors), errors)
+
+    def test_scene_hierarchy_rejects_cycle(self):
+        first = make_object("static_object", "first", "First")
+        second = make_object("static_object", "second", "Second")
+        first["parent"] = "second"
+        second["parent"] = "first"
+
+        with self.assertRaises(ValueError):
+            validate_scene_hierarchy([first, second])
 
     def test_save_roundtrip_and_dirty(self):
         scene_path = self.write_json("scene.json", [])

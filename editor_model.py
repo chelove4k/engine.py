@@ -25,6 +25,7 @@ from scene import (
     OBJECT_TYPE_RULES,
     custom_component_names,
     validate_object_data,
+    validate_scene_hierarchy,
 )
 from triggers import TRIGGER_FILTER_FIELDS, convex_polygon_contains_point
 
@@ -781,6 +782,143 @@ class EditorDocument:
             counter += 1
         return f"{base}_{counter}"
 
+    # -- иерархия объектов ------------------------------------------------
+
+    def _name_to_index(self) -> dict:
+        names = {}
+        for index in range(self.object_count()):
+            name = self.identity(index).get("name")
+            if name:
+                names.setdefault(str(name), index)
+        return names
+
+    def parent_name(self, index: int):
+        """Имя родителя объекта или None."""
+
+        parent = self.view(index).get("parent")
+        if isinstance(parent, str) and parent:
+            return parent
+        return None
+
+    def parent_index(self, index: int):
+        name = self.parent_name(index)
+        if name is None:
+            return None
+        return self._name_to_index().get(name)
+
+    def children(self, index: int) -> list[int]:
+        return [
+            other for other in range(self.object_count())
+            if self.parent_index(other) == index
+        ]
+
+    def descendants(self, index: int) -> list[int]:
+        """Все вложенные объекты, без самого ``index``."""
+
+        children = {}
+        for other in range(self.object_count()):
+            parent = self.parent_index(other)
+            if parent is not None:
+                children.setdefault(parent, []).append(other)
+
+        result = []
+        stack = list(reversed(children.get(index, [])))
+        seen = {index}
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            result.append(current)
+            stack.extend(reversed(children.get(current, [])))
+        return result
+
+    def subtree_indices(self, index: int) -> list[int]:
+        """``index`` и все его потомки в порядке обхода сверху вниз."""
+
+        return [index, *self.descendants(index)]
+
+    def hierarchy_rows(self) -> list[tuple[int, int]]:
+        """Пары ``(индекс объекта, уровень вложенности)`` для панели."""
+
+        children = {}
+        roots = []
+        for index in range(self.object_count()):
+            parent = self.parent_index(index)
+            if parent is None:
+                roots.append(index)
+            else:
+                children.setdefault(parent, []).append(index)
+
+        rows = []
+        seen = set()
+
+        def visit(index, depth):
+            if index in seen:
+                return
+            seen.add(index)
+            rows.append((index, depth))
+            for child in children.get(index, []):
+                visit(child, depth + 1)
+
+        for root in roots:
+            visit(root, 0)
+        for index in range(self.object_count()):
+            if index not in seen:
+                rows.append((index, 0))
+        return rows
+
+    def set_parent(self, index: int, parent_index: int | None) -> bool:
+        """Делает объект дочерним; ``None`` возвращает его в корень."""
+
+        if not self.is_scene:
+            raise ValueError("Иерархия доступна только в сцене")
+        if parent_index is None:
+            return self.clear_parent(index)
+        if not (0 <= parent_index < self.object_count()):
+            raise ValueError("Объект-родитель не найден")
+        if parent_index == index:
+            raise ValueError("Объект не может быть родителем самому себе")
+        if parent_index in self.descendants(index):
+            raise ValueError("Нельзя сделать дочерним собственного потомка")
+        parent_name = self.identity(parent_index).get("name")
+        if not parent_name:
+            raise ValueError("У объекта-родителя нет имени")
+        if self.parent_name(index) == parent_name:
+            return False
+        return self.set_field(index, ("parent",), str(parent_name))
+
+    def set_parent_name(self, index: int, name: str) -> bool:
+        name = str(name or "").strip()
+        if not name:
+            return self.clear_parent(index)
+        parent_index = self._name_to_index().get(name)
+        if parent_index is None:
+            raise ValueError(f"Объект-родитель не найден: {name}")
+        return self.set_parent(index, parent_index)
+
+    def clear_parent(self, index: int) -> bool:
+        entry = self.entry(index)
+        if _get_path(entry, ("parent",)) is None:
+            return False
+        self.begin_edit()
+        if not _delete_path(entry, ("parent",)):
+            return False
+        self._touch(index=index)
+        return True
+
+    def drag_indices(self, indices=None) -> list[int]:
+        """Выделенные объекты вместе со всеми потомками, без повторов."""
+
+        if indices is None:
+            indices = self.selection
+        result = set()
+        for index in indices:
+            if 0 <= index < self.object_count():
+                result.add(index)
+                result.update(self.descendants(index))
+        return sorted(result)
+
     # -- операции со списком ---------------------------------------------
 
     def select(self, index: int, *, add=False) -> None:
@@ -821,12 +959,15 @@ class EditorDocument:
             raise ValueError("Корневой объект префаба удалить нельзя")
         if indices is None:
             indices = self.selection
-        indices = sorted({int(index) for index in indices}, reverse=True)
+        indices = sorted({int(index) for index in indices})
         if not indices:
             return 0
+        expanded = set(indices)
+        for index in indices:
+            expanded.update(self.descendants(index))
         self.begin_edit()
         removed = 0
-        for index in indices:
+        for index in sorted(expanded, reverse=True):
             if 0 <= index < len(self.data):
                 del self.data[index]
                 removed += 1
@@ -840,35 +981,69 @@ class EditorDocument:
             raise ValueError("Префаб дублируется копированием файла")
         if indices is None:
             indices = self.selection
-        indices = sorted({int(index) for index in indices})
-        if not indices:
+        selection = sorted({int(index) for index in indices})
+        if not selection:
             return []
 
+        selected = set(selection)
+
+        def has_selected_ancestor(index):
+            parent = self.parent_index(index)
+            while parent is not None:
+                if parent in selected:
+                    return True
+                parent = self.parent_index(parent)
+            return False
+
+        # Если выбран и родитель, и его потомок, копируем поддерево один раз.
+        roots = [index for index in selection if not has_selected_ancestor(index)]
+        name_to_index = self._name_to_index()
+        names = set(self.existing_names())
+        plans = []
+        for root in roots:
+            block = self.subtree_indices(root)
+            new_names = {}
+            copies = []
+            for old_index in block:
+                source = copy.deepcopy(self.entry(old_index))
+                original = self.identity(old_index).get("name")
+                if original:
+                    base = f"{original}_copy"
+                    name = base
+                    counter = 2
+                    while name in names:
+                        name = f"{base}_{counter}"
+                        counter += 1
+                    names.add(name)
+                    new_names[old_index] = name
+                    self._set_name(source, name)
+                else:
+                    new_names[old_index] = None
+                copies.append((old_index, source))
+
+            for old_index, source in copies:
+                parent = self.parent_name(old_index)
+                if not parent:
+                    continue
+                parent_old = name_to_index.get(parent)
+                if parent_old in new_names and new_names[parent_old]:
+                    source["parent"] = new_names[parent_old]
+                else:
+                    source["parent"] = parent
+            plans.append((max(block) + 1, [source for _, source in copies]))
+
         self.begin_edit()
-        names = self.existing_names()
         created = []
         offset = 0
-        for index in indices:
-            source = copy.deepcopy(self.entry(index))
-            identity = self.identity(index)
-            original = identity.get("name")
-            if original:
-                base = f"{original}_copy"
-                name = base
-                counter = 2
-                while name in names:
-                    name = f"{base}_{counter}"
-                    counter += 1
-                names.add(name)
-                self._set_name(source, name)
-            insert_at = index + 1 + offset
-            self.data.insert(insert_at, source)
-            created.append(insert_at)
-            offset += 1
+        for insert_at, copies in sorted(plans):
+            position = insert_at + offset
+            self.data[position:position] = copies
+            created.extend(range(position, position + len(copies)))
+            offset += len(copies)
 
         self._touch(structural=True)
-        self.selection = list(created)
-        return created
+        self.selection = sorted(created)
+        return self.selection
 
     @staticmethod
     def _set_name(entry: dict, name: str) -> None:
@@ -905,6 +1080,9 @@ class EditorDocument:
         position = self.position(index)
         if position is not None and isinstance(expanded.get("visual"), dict):
             instance["visual"] = {"position": [position[0], position[1]]}
+        parent = self.parent_name(index)
+        if parent:
+            instance["parent"] = parent
 
         self.begin_edit()
         self.data[index] = instance
@@ -950,6 +1128,11 @@ class EditorDocument:
                 validate_object_data(data)
             except (TypeError, ValueError) as error:
                 errors.append(f"#{index + 1} {self.label(index)}: {error}")
+        if self.is_scene:
+            try:
+                validate_scene_hierarchy(self.data)
+            except (TypeError, ValueError) as error:
+                errors.append(str(error))
         return errors
 
     def save(self, path=None, *, force=False) -> Path:

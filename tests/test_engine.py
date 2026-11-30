@@ -1168,6 +1168,37 @@ class ValidationTests(unittest.TestCase):
                 },
             })
 
+    def test_object_allows_parent_name(self):
+        validate_object_data({
+            "object_type": "static_object",
+            "id": {"name": "child", "class": "Part"},
+            "parent": "root",
+            "visual": {
+                "sprite": "None",
+                "position": [0, 0],
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+        })
+
+    def test_parent_rejects_empty_and_self_reference(self):
+        base = {
+            "object_type": "static_object",
+            "id": {"name": "child", "class": "Part"},
+            "visual": {
+                "sprite": "None",
+                "position": [0, 0],
+                "scale": 1,
+                "rotation": 0,
+                "alpha": 1,
+            },
+        }
+        with self.assertRaises(ValueError):
+            validate_object_data({**base, "parent": ""})
+        with self.assertRaises(ValueError):
+            validate_object_data({**base, "parent": "child"})
+
     def test_stress_motion_scene_is_valid(self):
         scene_path = (
             PROJECT_DIR / "access" / "scenes" / "stress_motion.json"

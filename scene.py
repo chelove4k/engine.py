@@ -18,28 +18,32 @@ from triggers import validate_trigger
 OBJECT_TYPE_RULES = {
     "static_object": {
         "allowed": frozenset({
-            "id", "visual", "scripting", "transform", "components",
+            "id", "visual", "scripting", "transform", "components", "parent",
         }),
         "required": frozenset({"id"}),
     },
     "dynamic_object": {
-        "allowed": frozenset({"id", "visual", "scripting", "transform", "components"}),
+        "allowed": frozenset({
+            "id", "visual", "scripting", "transform", "components", "parent",
+        }),
         "required": frozenset(),
     },
     "background_object": {
-        "allowed": frozenset({"visual", "transform", "components"}),
+        "allowed": frozenset({"visual", "transform", "components", "parent"}),
         "required": frozenset({"visual"}),
     },
     "camera": {
-        "allowed": frozenset({"id", "visual", "transform", "components"}),
+        "allowed": frozenset({"id", "visual", "transform", "components", "parent"}),
         "required": frozenset({"id", "visual"}),
     },
     "manager": {
-        "allowed": frozenset({"id", "scripting", "components"}),
+        "allowed": frozenset({"id", "scripting", "components", "parent"}),
         "required": frozenset({"id", "scripting"}),
     },
     "trigger_object": {
-        "allowed": frozenset({"id", "scripting", "trigger", "components"}),
+        "allowed": frozenset({
+            "id", "scripting", "trigger", "components", "parent",
+        }),
         "required": frozenset({"id", "trigger"}),
     },
 }
@@ -48,7 +52,10 @@ ENGINE_COMPONENT_NAMES = frozenset(
     {"id", "visual", "scripting", "transform", "trigger", "components"}
 )
 ENGINE_FIELDS = frozenset(
-    {"object_type", *ENGINE_COMPONENT_NAMES, "_id", "object_id", "render_id"}
+    {
+        "object_type", *ENGINE_COMPONENT_NAMES, "parent",
+        "_id", "object_id", "render_id",
+    }
 )
 
 # Эти имена принадлежат движку или жизненному циклу скрипта и не могут быть
@@ -270,6 +277,13 @@ def validate_object_data(data: dict) -> None:
         if "type" in identity:
             validate_cache_string(identity["type"], "id.type")
 
+    parent_name = data.get("parent")
+    if parent_name is not None:
+        if not isinstance(parent_name, str) or not parent_name.strip():
+            raise ValueError("Поле 'parent' должно быть непустым именем объекта")
+        if identity is not None and parent_name == identity.get("name"):
+            raise ValueError("Объект не может быть родителем самому себе")
+
     if "visual" in data:
         visual = data["visual"]
         if not isinstance(visual, dict):
@@ -328,3 +342,61 @@ def validate_object_data(data: dict) -> None:
                 parse_network_directives(network)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Компонент 'scripting.network': {error}") from error
+
+
+def validate_scene_hierarchy(objects) -> None:
+    """Проверяет ссылки ``parent`` во всём списке объектов сцены.
+
+    Поле ``parent`` хранит имя объекта-родителя.  Проверка нужна отдельно от
+    ``validate_object_data``: она видит только один объект и не может понять,
+    существует ли родитель и нет ли цикла.
+    """
+
+    if not isinstance(objects, (list, tuple)):
+        raise TypeError("Сцена должна быть списком объектов")
+
+    index_by_name = {}
+    for index, data in enumerate(objects):
+        if not isinstance(data, dict):
+            continue
+        identity = data.get("id")
+        if not isinstance(identity, dict):
+            continue
+        name = identity.get("name")
+        if isinstance(name, str) and name:
+            index_by_name.setdefault(name, index)
+
+    for index, data in enumerate(objects):
+        if not isinstance(data, dict):
+            continue
+        parent = data.get("parent")
+        if parent is None:
+            continue
+        if not isinstance(parent, str) or not parent.strip():
+            raise ValueError(
+                f"Объект #{index + 1}: поле 'parent' должно быть непустым "
+                f"именем объекта"
+            )
+        if parent not in index_by_name:
+            raise ValueError(
+                f"Объект #{index + 1}: родитель {parent!r} не найден в сцене"
+            )
+
+        seen = {index}
+        current = index_by_name[parent]
+        while current is not None:
+            if current in seen:
+                raise ValueError(
+                    f"Объект #{index + 1}: циклическая иерархия родителей "
+                    f"вокруг {parent!r}"
+                )
+            seen.add(current)
+            parent_data = objects[current]
+            next_name = (
+                parent_data.get("parent")
+                if isinstance(parent_data, dict) else None
+            )
+            if not isinstance(next_name, str) or not next_name:
+                break
+            current = index_by_name.get(next_name)
+

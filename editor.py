@@ -94,6 +94,7 @@ SHORTCUTS = [
     ("L", "подписи выделения"),
     ("Клик по полю инспектора", "правка, Enter — применить"),
     ("Средний клик по полю", "сбросить override префаба"),
+    ("Строка «Объекты»", "перетащить на другую — сделать дочерней"),
     ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
     ("Кнопка в заголовке", "открепить / вернуть панель"),
     ("F1 / ?", "эта справка"),
@@ -200,6 +201,8 @@ class SceneEditor(arcade.Window):
         self._placeholders: list = []
         self._hier_rows: list = []
         self._hier_scroll = 0
+        self._hier_drag = None
+        self._hier_drop = None
         self._insp_rows: list = []
         self._buttons: list = []
         self._mouse = (0.0, 0.0)
@@ -826,16 +829,18 @@ class SceneEditor(arcade.Window):
         list_top = top - HEADER_H
         list_bottom = bottom + 4
 
-        count = self.doc.object_count()
+        rows = self.doc.hierarchy_rows()
+        count = len(rows)
         visible = max(1, int((list_top - list_bottom) // ROW_H))
         max_scroll = max(0, count - visible)
         self._hier_scroll = _clamp(self._hier_scroll, 0, max_scroll)
         self._hier_rows = []
 
         for row in range(visible):
-            index = row + self._hier_scroll
-            if index >= count:
+            position = row + self._hier_scroll
+            if position >= count:
                 break
+            index, depth = rows[position]
             row_top = list_top - row * ROW_H
             row_bottom = row_top - ROW_H
             if row_bottom < bottom:
@@ -853,18 +858,30 @@ class SceneEditor(arcade.Window):
             arcade.draw_lbwh_rectangle_filled(
                 left + 4, row_bottom + 1, width - 8, ROW_H - 2, fill
             )
+            if self._hier_drop == index:
+                arcade.draw_lbwh_rectangle_outline(
+                    left + 4, row_bottom + 1, width - 8, ROW_H - 2,
+                    COL_ACCENT, 2,
+                )
 
+            indent = depth * 14
             self.text(
-                str(index + 1), left + 12, (row_top + row_bottom) / 2,
+                str(position + 1), left + 10, (row_top + row_bottom) / 2,
                 COL_DIM, 10, anchor_y="center",
             )
+            if depth:
+                arcade.draw_circle_filled(
+                    left + 28 + indent,
+                    (row_top + row_bottom) / 2,
+                    2.0, COL_BORDER,
+                )
             combined = self.doc.label(index)
             subtitle = self.doc.subtitle(index)
             if subtitle and subtitle != combined:
                 combined = f"{combined} · {subtitle}"
             self.text(
-                self._truncate(combined, width - 46, 12),
-                left + 34, (row_top + row_bottom) / 2,
+                self._truncate(combined, width - 50 - indent, 12),
+                left + 36 + indent, (row_top + row_bottom) / 2,
                 COL_TEXT, 12, anchor_y="center",
             )
             self._hier_rows.append((row_bottom, row_top, index))
@@ -914,6 +931,13 @@ class SceneEditor(arcade.Window):
                 lambda text: self.doc.set_field(index, ("id", "class"), text),
                 ("id", "class"),
             )
+
+        parent_name = self.doc.parent_name(index)
+        add(
+            "parent", "Родитель", parent_name or "",
+            lambda text: self._set_parent(index, text),
+            ("parent",),
+        )
 
         visual = view.get("visual")
         if isinstance(visual, dict):
@@ -1174,7 +1198,7 @@ class SceneEditor(arcade.Window):
     def _draw_help(self):
         self._modal_background()
         width = 640
-        height = min(560, self.height - 80)
+        height = min(600, self.height - 80)
         left = (self.width - width) / 2
         bottom = (self.height - height) / 2
         arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
@@ -2122,13 +2146,36 @@ class SceneEditor(arcade.Window):
         value = float(text)
         x, y = position
         if axis == 0:
-            x = value
+            new_x, new_y = value, y
         else:
-            y = value
-        self.doc.set_position(index, x, y)
+            new_x, new_y = x, value
+        delta_x, delta_y = new_x - x, new_y - y
+
+        targets = self.doc.drag_indices([index])
+        self.doc.begin_edit()
+        for target in targets:
+            target_position = self.doc.position(target)
+            if target_position is None:
+                continue
+            if target == index:
+                target_x, target_y = new_x, new_y
+            else:
+                target_x = target_position[0] + delta_x
+                target_y = target_position[1] + delta_y
+            self.doc.set_position(
+                target, target_x, target_y, snapshot=False
+            )
+            self._move_sprite(target, target_x, target_y)
 
     def _set_number(self, index, path, text):
         self.doc.set_field(index, path, float(text))
+
+    def _set_parent(self, index, text):
+        text = text.strip()
+        if not text:
+            self.doc.clear_parent(index)
+            return
+        self.doc.set_parent_name(index, text)
 
     def _set_trigger_filter(self, index, field_name, text):
         values = [part.strip() for part in text.split(",") if part.strip()]
@@ -2163,7 +2210,7 @@ class SceneEditor(arcade.Window):
 
     def _nudge(self, dx, dy):
         movable = [
-            index for index in self.doc.selection
+            index for index in self.doc.drag_indices(self.doc.selection)
             if self.doc.position(index) is not None
         ]
         if not movable:
@@ -2258,7 +2305,7 @@ class SceneEditor(arcade.Window):
 
     def _begin_drag(self, world_x, world_y):
         items = {}
-        for index in self.doc.selection:
+        for index in self.doc.drag_indices(self.doc.selection):
             position = self.doc.position(index)
             if position is not None:
                 items[index] = position
@@ -2274,6 +2321,16 @@ class SceneEditor(arcade.Window):
         self._mouse = (x, y)
         if self._panel_drag is not None:
             self._panel_drag_move(x, y)
+            return
+        if self._hier_drag is not None:
+            start_x, start_y = self._hier_drag["start"]
+            if not self._hier_drag["moved"]:
+                if abs(x - start_x) + abs(y - start_y) < 4:
+                    return
+                self._hier_drag["moved"] = True
+            target = self._hier_row_at(y)
+            dragged = self._hier_drag["index"]
+            self._hier_drop = target if target != dragged else None
             return
         if self._pan is not None:
             # ``dx``/``dy`` — смещение с прошлого события, а не с момента
@@ -2305,6 +2362,8 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        if self._hier_drag is not None and button == arcade.MOUSE_BUTTON_LEFT:
+            self._hier_release(x, y)
         if (
             self._panel_drag is not None
             and button == arcade.MOUSE_BUTTON_LEFT
@@ -2807,11 +2866,57 @@ class SceneEditor(arcade.Window):
             )
         return True
 
-    def _hierarchy_press(self, x, y, modifiers):
+    def _hier_row_at(self, y):
         for row_bottom, row_top, index in self._hier_rows:
             if row_bottom <= y <= row_top:
-                self.doc.select(index, add=bool(modifiers & arcade.key.MOD_SHIFT))
+                return index
+        return None
+
+    def _hierarchy_press(self, x, y, modifiers):
+        self._hier_drop = None
+        for row_bottom, row_top, index in self._hier_rows:
+            if row_bottom <= y <= row_top:
+                if modifiers & arcade.key.MOD_SHIFT:
+                    self.doc.select(index, add=True)
+                else:
+                    self.doc.select(index)
+                self._hier_drag = {
+                    "index": index,
+                    "start": (x, y),
+                    "moved": False,
+                }
                 return
+        if not (modifiers & arcade.key.MOD_SHIFT):
+            self.doc.selection = []
+
+    def _hier_release(self, x, y):
+        drag = self._hier_drag
+        self._hier_drag = None
+        self._hier_drop = None
+        if drag is None or not drag["moved"]:
+            return
+        index = drag["index"]
+        target = self._hier_row_at(y)
+        left, bottom, right, top = self._panel_rect(PANEL_HIERARCHY)
+        inside = left <= x <= right and bottom <= y <= top
+        try:
+            if target is not None:
+                if target == index:
+                    return
+                self.doc.set_parent(index, target)
+                self.set_status(
+                    f"{self.doc.label(index)} теперь дочерний у "
+                    f"{self.doc.label(target)}",
+                    ok=True,
+                )
+            elif inside:
+                if self.doc.clear_parent(index):
+                    self.set_status(
+                        f"{self.doc.label(index)} больше не дочерний",
+                        ok=True,
+                    )
+        except ValueError as error:
+            self.set_status(str(error), error=True)
 
     def _inspector_press(self, x, y, button):
         index = self.doc.selection[-1] if self.doc.selection else None
@@ -3285,6 +3390,31 @@ def _run_self_test(window):
                     document.object_count() == before,
                     "конструктор: отмена не убрала объект",
                 )
+
+        # Иерархия: объект становится дочерним через поле инспектора,
+        # а панель объектов показывает его с отступом.
+        named = [
+            index for index in range(document.object_count())
+            if document.identity(index).get("name")
+        ]
+        if len(named) >= 2:
+            parent_index, child_index = named[0], named[1]
+            parent_name = document.identity(parent_index)["name"]
+            window._set_parent(child_index, parent_name)
+            check(
+                document.parent_name(child_index) == parent_name,
+                "поле «Родитель» не сделало объект дочерним",
+            )
+            check(
+                (child_index, 1) in document.hierarchy_rows(),
+                "дочерний объект не получил отступ в списке",
+            )
+            fields = window._inspector_fields(child_index)
+            check(
+                any(row["key"] == "parent" for row in fields),
+                "в инспекторе нет поля «Родитель»",
+            )
+            document.undo()
 
     return problems
 

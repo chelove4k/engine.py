@@ -42,6 +42,7 @@ from scene import (
     component_specs_from_data,
     custom_component_names,
     validate_object_data,
+    validate_scene_hierarchy,
 )
 
 _DEPENDENCIES = contextvars.ContextVar("pyengine_dependencies", default=None)
@@ -1449,6 +1450,7 @@ def create_object(json_text, deps: dict | None = None):
             item = resolve_prefab(copy.deepcopy(item))
             validate_object_data(item)
             prepared.append(item)
+        validate_scene_hierarchy(prepared)
         objects = [GameObject(item, deps=deps) for item in prepared]
         GameObject.register_many(objects)
         return objects
