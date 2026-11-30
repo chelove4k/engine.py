@@ -1181,7 +1181,10 @@ PANEL_TITLE_HEIGHT = 34
 FLOAT_PANEL_HEIGHT = 520.0
 FLOAT_PANEL_MARGIN = 48.0
 PANEL_MIN_VISIBLE = 64.0
+PANEL_MIN_WIDTH = 150.0
+MIN_VIEWPORT_WIDTH = 240.0
 DOCK_SNAP = 28.0
+PANEL_RESIZE_TOLERANCE = 4.0
 
 
 class PanelLayout:
@@ -1206,6 +1209,7 @@ class PanelLayout:
                 "side": side,
                 "docked": True,
                 "rect": None,
+                "width": float(PANEL_WIDTHS[name]),
                 "z": self._top_z,
             }
 
@@ -1229,7 +1233,7 @@ class PanelLayout:
         state = self._panels[name]
         if not state["docked"]:
             return tuple(state["rect"])
-        width = PANEL_WIDTHS[name]
+        width = state["width"]
         bottom = self.margin_bottom
         top = self.height - self.margin_top
         if state["side"] == PANEL_LEFT:
@@ -1238,6 +1242,55 @@ class PanelLayout:
             float(self.width - width), float(bottom),
             float(self.width), float(top),
         )
+
+    def width_of(self, name) -> float:
+        """Ширина панели в доке; у плавающей — последняя ширина до отрыва."""
+
+        return float(self._panels[name]["width"])
+
+    def set_docked_width(self, name, width) -> bool:
+        """Изменить ширину пристыкованной панели в пределах окна."""
+
+        state = self._panels[name]
+        if not state["docked"]:
+            return False
+        clamped = self._clamp_width(name, width)
+        if clamped == state["width"]:
+            return False
+        state["width"] = clamped
+        return True
+
+    def edge_x(self, name):
+        """Экранная координата внутреннего края панели или None."""
+
+        if not self.is_docked(name):
+            return None
+        left, _bottom, right, _top = self.rect(name)
+        return right if self.side(name) == PANEL_LEFT else left
+
+    def resize_edge_at(self, x, y):
+        """Имя пристыкованной панели, если точка попала в полосу захвата."""
+
+        for panel in self.docked_panels():
+            left, bottom, right, top = self.rect(panel)
+            edge = right if self.side(panel) == PANEL_LEFT else left
+            if (
+                bottom <= y <= top
+                and abs(x - edge) <= PANEL_RESIZE_TOLERANCE
+            ):
+                return panel
+        return None
+
+    def resize_to(self, name, x) -> bool:
+        """Потянуть внутренний край панели в экранную координату ``x``."""
+
+        if not self.is_docked(name):
+            return False
+        if self.side(name) == PANEL_LEFT:
+            width = x
+        else:
+            width = self.width - x
+        return self.set_docked_width(name, width)
 
     def float_rect(self, name):
         state = self._panels[name]
@@ -1249,7 +1302,9 @@ class PanelLayout:
         self.width = max(1, int(width))
         self.height = max(1, int(height))
         for name, state in self._panels.items():
-            if not state["docked"]:
+            if state["docked"]:
+                state["width"] = self._clamp_width(name, state["width"])
+            else:
                 self._clamp_float(name)
 
     # -- перестыковка -----------------------------------------------------
@@ -1383,6 +1438,15 @@ class PanelLayout:
         return [name for name in self._panels if self._panels[name]["docked"]]
 
     # -- внутреннее -------------------------------------------------------
+
+    def _clamp_width(self, name, width) -> float:
+        other = 0.0
+        for other_name, state in self._panels.items():
+            if other_name != name and state["docked"]:
+                other += state["width"]
+        maximum = self.width - other - MIN_VIEWPORT_WIDTH
+        maximum = max(PANEL_MIN_WIDTH, maximum)
+        return min(max(float(width), PANEL_MIN_WIDTH), maximum)
 
     def _clamp_float(self, name) -> None:
         state = self._panels[name]

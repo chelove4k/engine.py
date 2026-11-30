@@ -7,9 +7,11 @@ from pathlib import Path
 from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
+    MIN_VIEWPORT_WIDTH,
     PANEL_HIERARCHY,
     PANEL_INSPECTOR,
     PANEL_LEFT,
+    PANEL_MIN_WIDTH,
     PANEL_RIGHT,
     PanelLayout,
     EditorDocument,
@@ -911,6 +913,55 @@ class PanelLayoutTests(unittest.TestCase):
         self.assertEqual(self.layout.panel_at(100, 400), PANEL_HIERARCHY)
         self.assertEqual(self.layout.panel_at(1300, 400), PANEL_INSPECTOR)
         self.assertIsNone(self.layout.panel_at(700, 400))
+
+    def test_resize_docked_panels_keeps_viewport_in_sync(self):
+        edge = self.layout.edge_x(PANEL_HIERARCHY)
+        self.assertEqual(edge, 250.0)
+        self.assertEqual(
+            self.layout.resize_edge_at(edge, 400), PANEL_HIERARCHY
+        )
+        self.assertIsNone(self.layout.resize_edge_at(700, 400))
+
+        self.assertTrue(self.layout.resize_to(PANEL_HIERARCHY, 320))
+        self.assertEqual(self.layout.width_of(PANEL_HIERARCHY), 320.0)
+        self.assertEqual(self.layout.rect(PANEL_HIERARCHY)[2], 320.0)
+        self.assertEqual(self.layout.viewport_rect()[0], 320.0)
+        self.assertFalse(self.layout.resize_to(PANEL_HIERARCHY, 320))
+
+        edge = self.layout.edge_x(PANEL_INSPECTOR)
+        self.assertEqual(edge, 1160.0)
+        self.assertEqual(
+            self.layout.resize_edge_at(edge, 400), PANEL_INSPECTOR
+        )
+        self.assertTrue(self.layout.resize_to(PANEL_INSPECTOR, 1240))
+        self.assertEqual(self.layout.width_of(PANEL_INSPECTOR), 260.0)
+        self.assertEqual(self.layout.rect(PANEL_INSPECTOR)[0], 1240.0)
+        self.assertEqual(self.layout.viewport_rect()[2], 1240.0)
+
+    def test_resize_clamps_to_minimum_and_keeps_viewport(self):
+        self.layout.resize_to(PANEL_HIERARCHY, -500)
+        self.assertEqual(self.layout.width_of(PANEL_HIERARCHY), PANEL_MIN_WIDTH)
+
+        self.layout.resize_to(PANEL_HIERARCHY, 5000)
+        left, _bottom, right, _top = self.layout.viewport_rect()
+        self.assertGreaterEqual(right - left, MIN_VIEWPORT_WIDTH)
+
+    def test_floating_panel_has_no_resize_edge(self):
+        self.layout.detach(PANEL_INSPECTOR)
+        self.assertIsNone(self.layout.edge_x(PANEL_INSPECTOR))
+        self.assertIsNone(self.layout.resize_edge_at(1160, 400))
+        self.assertFalse(self.layout.resize_to(PANEL_INSPECTOR, 1100))
+        self.assertEqual(self.layout.width_of(PANEL_INSPECTOR), 340.0)
+
+    def test_window_resize_clamps_docked_widths(self):
+        self.layout.resize_to(PANEL_HIERARCHY, 600)
+        self.layout.resize(900, 600)
+
+        left, _bottom, right, _top = self.layout.viewport_rect()
+        self.assertGreaterEqual(right - left, MIN_VIEWPORT_WIDTH)
+        self.assertLessEqual(
+            self.layout.rect(PANEL_INSPECTOR)[0], 900.0
+        )
 
     def test_resize_clamps_floating_panel(self):
         self.layout.detach(PANEL_INSPECTOR)

@@ -31,7 +31,6 @@ from editor_model import (
     OBJECT_TYPES,
     PANEL_HIERARCHY,
     PANEL_INSPECTOR,
-    PANEL_WIDTHS,
     EditorDocument,
     PanelLayout,
     filter_assets,
@@ -45,8 +44,6 @@ WINDOW_TITLE = "pyengine · редактор сцен"
 WINDOW_WIDTH = 1500
 WINDOW_HEIGHT = 900
 
-HIER_W = PANEL_WIDTHS[PANEL_HIERARCHY]
-INSP_W = PANEL_WIDTHS[PANEL_INSPECTOR]
 TOOLBAR_H = 46
 STATUS_H = 26
 ROW_H = 23
@@ -95,6 +92,7 @@ SHORTCUTS = [
     ("Клик по полю инспектора", "правка, Enter — применить"),
     ("Средний клик по полю", "сбросить override префаба"),
     ("Строка «Объекты»", "перетащить на другую — сделать дочерней"),
+    ("Край панели", "перетащить, чтобы изменить ширину"),
     ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
     ("Кнопка в заголовке", "открепить / вернуть панель"),
     ("F1 / ?", "эта справка"),
@@ -210,6 +208,7 @@ class SceneEditor(arcade.Window):
         self._pan = None
         self._box = None
         self._panel_drag = None
+        self._resize = None
         self._edit = None
         self._prompt = None
         self._picker = None
@@ -518,6 +517,7 @@ class SceneEditor(arcade.Window):
         self._draw_toolbar()
         for name in self.panels.docked_panels():
             self._draw_panel(name, self._panel_rect(name))
+        self._draw_panel_resizers()
         self._draw_labels()
         for name in self.panels.floating_panels():
             rect = self._panel_rect(name)
@@ -691,18 +691,19 @@ class SceneEditor(arcade.Window):
         width, height = self.width, self.height
         top = height - TOOLBAR_H
 
+        hier_width = self.panels.width_of(PANEL_HIERARCHY)
         mode = "префаб" if self.doc.is_prefab else "сцена"
         self.text(
-            self._truncate(self.doc.title, HIER_W - 96, 12),
+            self._truncate(self.doc.title, hier_width - 96, 12),
             12, top + TOOLBAR_H / 2,
             COL_TEXT, 12, anchor_y="center", bold=True,
         )
         self.text(
-            mode, HIER_W - 12, top + TOOLBAR_H / 2,
+            mode, hier_width - 12, top + TOOLBAR_H / 2,
             COL_MUTED, 10, anchor_x="right", anchor_y="center",
         )
 
-        x = HIER_W + 10
+        x = hier_width + 10
         y = top + 9
         button_height = TOOLBAR_H - 18
         self._buttons = []
@@ -822,6 +823,27 @@ class SceneEditor(arcade.Window):
             self._draw_hierarchy(rect)
         else:
             self._draw_inspector(rect)
+
+    def _draw_panel_resizers(self):
+        """Ручки на внутренних краях док-панелей."""
+
+        hovered = self.panels.resize_edge_at(*self._mouse)
+        for name in self.panels.docked_panels():
+            edge = self.panels.edge_x(name)
+            if edge is None:
+                continue
+            _left, bottom, _right, top = self._panel_rect(name)
+            active = self._resize == name
+            hover = hovered == name
+            if active or hover:
+                arcade.draw_line(edge, bottom, edge, top, COL_ACCENT, 3)
+            grip = COL_ACCENT if (active or hover) else COL_BORDER
+            center_y = (bottom + top) / 2
+            for offset in (-18, 0, 18):
+                arcade.draw_line(
+                    edge - 4, center_y + offset, edge + 4, center_y + offset,
+                    grip, 2,
+                )
 
     def _draw_hierarchy(self, rect):
         left, bottom, right, top = rect
@@ -1198,7 +1220,7 @@ class SceneEditor(arcade.Window):
     def _draw_help(self):
         self._modal_background()
         width = 640
-        height = min(600, self.height - 80)
+        height = min(640, self.height - 80)
         left = (self.width - width) / 2
         bottom = (self.height - height) / 2
         arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
@@ -2269,6 +2291,13 @@ class SceneEditor(arcade.Window):
             self._commit_edit()
 
         panel = self._panel_at(x, y)
+        resize = (
+            self.panels.resize_edge_at(x, y)
+            if button == arcade.MOUSE_BUTTON_LEFT else None
+        )
+        if resize is not None and (panel is None or panel == resize):
+            self._resize = resize
+            return
         if panel is not None:
             self._panel_press(panel, x, y, button, modifiers)
             return
@@ -2319,6 +2348,9 @@ class SceneEditor(arcade.Window):
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
         self._mouse = (x, y)
+        if self._resize is not None:
+            self.panels.resize_to(self._resize, x)
+            return
         if self._panel_drag is not None:
             self._panel_drag_move(x, y)
             return
@@ -2362,6 +2394,8 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        if self._resize is not None:
+            self._resize = None
         if self._hier_drag is not None and button == arcade.MOUSE_BUTTON_LEFT:
             self._hier_release(x, y)
         if (
@@ -3218,7 +3252,8 @@ def _run_self_test(window):
         "панель не вернулась в док у своего края",
     )
     check(
-        window.viewport_rect()[0] == HIER_W,
+        window.viewport_rect()[0]
+        == window.panels.width_of(PANEL_HIERARCHY),
         "после возврата в док область мира не сузилась",
     )
 
@@ -3242,6 +3277,46 @@ def _run_self_test(window):
         window.panels.is_docked(PANEL_HIERARCHY),
         "кнопка в заголовке не вернула панель в док",
     )
+
+    # Ширина панели: внутренний край списка объектов тянется мышью.
+    edge_rect = window._panel_rect(PANEL_HIERARCHY)
+    edge_x = edge_rect[2]
+    edge_y = (edge_rect[1] + edge_rect[3]) / 2
+    start_width = window.panels.width_of(PANEL_HIERARCHY)
+    window.on_mouse_press(edge_x, edge_y, arcade.MOUSE_BUTTON_LEFT, 0)
+    window.on_mouse_drag(
+        edge_x + 60, edge_y, 60, 0, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    window.on_mouse_release(
+        edge_x + 60, edge_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window.panels.width_of(PANEL_HIERARCHY) > start_width,
+        "перетаскивание края не изменило ширину списка объектов",
+    )
+    check(
+        window.viewport_rect()[0]
+        == window.panels.width_of(PANEL_HIERARCHY),
+        "область мира не учла новую ширину панели",
+    )
+    window.panels.set_docked_width(PANEL_HIERARCHY, start_width)
+
+    # Левый край инспектора тоже меняет ширину.
+    edge_rect = window._panel_rect(PANEL_INSPECTOR)
+    edge_x = edge_rect[0]
+    start_width = window.panels.width_of(PANEL_INSPECTOR)
+    window.on_mouse_press(edge_x, edge_y, arcade.MOUSE_BUTTON_LEFT, 0)
+    window.on_mouse_drag(
+        edge_x - 40, edge_y, -40, 0, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    window.on_mouse_release(
+        edge_x - 40, edge_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window.panels.width_of(PANEL_INSPECTOR) > start_width,
+        "перетаскивание края не изменило ширину инспектора",
+    )
+    window.panels.set_docked_width(PANEL_INSPECTOR, start_width)
 
     document.selection = [index]
     window.on_key_press(arcade.key.RIGHT, 0)
