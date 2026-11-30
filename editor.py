@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ import arcade
 from config import PROJECT_DIR, resolve_project_path
 from debug_tools import build_debug_command
 from editor_model import (
+    LIBRARY_KIND_LABELS,
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     PANEL_HIERARCHY,
@@ -34,11 +36,16 @@ from editor_model import (
     EditorDocument,
     PanelLayout,
     component_defaults,
+    copy_library_entries,
+    create_library_entry,
+    default_library_name,
     filter_assets,
     format_component_value,
+    list_library_directory,
     make_object_from_form,
     parse_component_value,
     project_relative,
+    resolve_library_path,
     scan_access_assets,
 )
 from scene import ENGINE_FIELDS, OBJECT_TYPE_RULES, custom_component_names
@@ -96,6 +103,10 @@ SHORTCUTS = [
     ("Средний клик по полю", "сбросить override префаба"),
     ("Строка параметра компонента", "форма параметров; СКМ — умолчание"),
     ("Строка «Объекты»", "перетащить на другую — сделать дочерней"),
+    ("Библиотека внизу", "файлы проекта: двойной клик — открыть"),
+    ("ПКМ в библиотеке", "создать скрипт, компонент, сцену, префаб или папку"),
+    ("Перетаскивание файлов", "бросьте файлы в библиотеку, чтобы скопировать"),
+    ("Верхний край библиотеки", "перетащить, чтобы изменить высоту"),
     ("Край панели", "перетащить, чтобы изменить ширину"),
     ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
     ("Кнопка в заголовке", "открепить / вернуть панель"),
@@ -132,6 +143,45 @@ GALLERY_TILE_W = 196
 GALLERY_TILE_H = 154
 GALLERY_GAP = 12
 
+LIBRARY_MIN_H = 124
+LIBRARY_DEFAULT_H = 232
+LIBRARY_HEADER_H = 34
+LIBRARY_TILE_W = 150
+LIBRARY_TILE_H = 70
+LIBRARY_GAP = 8
+LIBRARY_PAD = 10
+LIBRARY_RESIZE_TOLERANCE = 4
+LIBRARY_DOUBLE_CLICK = 0.45
+
+LIBRARY_CREATE_DIRS = {
+    "script": ("access", "scripts"),
+    "component": ("access", "components"),
+    "scene": ("access", "scenes"),
+    "prefab": ("access", "prefabs"),
+}
+
+LIBRARY_ICON_COLORS = {
+    "folder": (205, 168, 92),
+    "script": (92, 158, 220),
+    "component": (158, 122, 220),
+    "scene": (92, 190, 150),
+    "prefab": (220, 150, 92),
+    "image": (220, 112, 160),
+    "json": (158, 178, 198),
+    "file": (140, 150, 160),
+}
+
+LIBRARY_ICON_LABELS = {
+    "folder": "DIR",
+    "script": "PY",
+    "component": "CMP",
+    "scene": "SCN",
+    "prefab": "PRF",
+    "image": "IMG",
+    "json": "{}",
+    "file": "·",
+}
+
 
 def _is_no_sprite(path) -> bool:
     return path is None or (
@@ -163,6 +213,7 @@ class SceneEditor(arcade.Window):
             update_rate=1 / 60,
             antialiasing=False,
         )
+        self._enable_file_drops()
         try:
             self.set_minimum_size(1024, 640)
         except AttributeError:
@@ -180,11 +231,12 @@ class SceneEditor(arcade.Window):
         self.cam_zoom = 1.0
         self._make_cameras()
 
+        self._library_height = int(LIBRARY_DEFAULT_H)
         self.panels = PanelLayout(
             self.width,
             self.height,
             margin_top=TOOLBAR_H,
-            margin_bottom=STATUS_H,
+            margin_bottom=STATUS_H + self._library_height,
         )
 
         self._texts: dict = {}
@@ -231,9 +283,20 @@ class SceneEditor(arcade.Window):
         self._self_test_result = None
         self._test_process = None
 
+        self._library_dir = self._default_library_dir()
+        self._library_entries: list[dict] = []
+        self._library_tiles: list[tuple] = []
+        self._library_breadcrumbs: list[tuple] = []
+        self._library_scroll = 0
+        self._library_selected = None
+        self._library_context = None
+        self._library_resize = None
+        self._library_last_click = (0.0, None)
+
         self._status_text = ""
         self._status_color = COL_MUTED
         self._status_until = 0.0
+        self._library_refresh()
 
         self._rebuild_view_objects()
         self._revision = self.doc.revision
@@ -244,6 +307,33 @@ class SceneEditor(arcade.Window):
         )
 
     # -- служебное --------------------------------------------------------
+
+    def _enable_file_drops(self):
+        """Разрешает Windows бросать файлы в окно редактора."""
+
+        self._file_drops = True
+        hwnd = getattr(self, "_hwnd", None)
+        if hwnd is None:
+            return
+        try:
+            from pyglet.window import win32 as win32_window
+
+            win32_window._shell32.DragAcceptFiles(hwnd, True)
+            constants = win32_window.constants
+            if getattr(constants, "WINDOWS_7_OR_GREATER", False):
+                for name in (
+                    "WM_DROPFILES", "WM_COPYDATA", "WM_COPYGLOBALDATA",
+                ):
+                    message = getattr(constants, name, None)
+                    if message is None:
+                        continue
+                    win32_window._user32.ChangeWindowMessageFilterEx(
+                        hwnd, message, constants.MSGFLT_ALLOW, None
+                    )
+        except Exception:
+            # Не на Windows или изменился внутренний API pyglet:
+            # остальные возможности редактора должны работать.
+            pass
 
     def _make_cameras(self):
         width, height = self.get_size()
@@ -525,11 +615,14 @@ class SceneEditor(arcade.Window):
             self._draw_panel(name, self._panel_rect(name))
         self._draw_panel_resizers()
         self._draw_labels()
+        self._draw_asset_library()
         for name in self.panels.floating_panels():
             rect = self._panel_rect(name)
             self._draw_floating_frame(rect)
             self._draw_panel(name, rect)
         self._draw_status()
+        if self._library_context is not None:
+            self._draw_library_context()
         if self._picker is not None:
             self._draw_picker()
         if self._help:
@@ -562,6 +655,16 @@ class SceneEditor(arcade.Window):
         panels = getattr(self, "panels", None)
         if panels is not None:
             panels.resize(width, height)
+        if hasattr(self, "_library_height"):
+            maximum = max(
+                LIBRARY_MIN_H, height - TOOLBAR_H - STATUS_H - 180
+            )
+            self._library_height = int(
+                _clamp(self._library_height, LIBRARY_MIN_H, maximum)
+            )
+            if panels is not None:
+                panels.margin_bottom = STATUS_H + self._library_height
+            self._library_clamp_scroll()
 
     def _draw_world(self):
         self.world_camera.position = (self.cam_x, self.cam_y)
@@ -852,6 +955,566 @@ class SceneEditor(arcade.Window):
                     edge - 4, center_y + offset, edge + 4, center_y + offset,
                     grip, 2,
                 )
+
+    # -- библиотека ассетов ----------------------------------------------
+
+    @staticmethod
+    def _default_library_dir():
+        access = PROJECT_DIR / "access"
+        return access.resolve() if access.is_dir() else PROJECT_DIR.resolve()
+
+    def _library_rect(self):
+        return (
+            0.0, float(STATUS_H),
+            float(self.width), float(STATUS_H + self._library_height),
+        )
+
+    def _library_max_height(self):
+        return max(
+            LIBRARY_MIN_H,
+            self.height - TOOLBAR_H - STATUS_H - 180,
+        )
+
+    def _library_columns(self):
+        width = self.width - 2 * LIBRARY_PAD
+        return max(
+            1,
+            int((width + LIBRARY_GAP) // (LIBRARY_TILE_W + LIBRARY_GAP)),
+        )
+
+    def _library_visible_rows(self):
+        top = STATUS_H + self._library_height - LIBRARY_HEADER_H
+        bottom = STATUS_H + 6
+        return max(
+            1,
+            int(
+                (top - bottom + LIBRARY_GAP)
+                // (LIBRARY_TILE_H + LIBRARY_GAP)
+            ),
+        )
+
+    def _library_content_rows(self):
+        if not self._library_entries:
+            return 0
+        return math.ceil(
+            len(self._library_entries) / self._library_columns()
+        )
+
+    def _library_clamp_scroll(self):
+        maximum = max(
+            0,
+            self._library_content_rows() - self._library_visible_rows(),
+        )
+        self._library_scroll = int(
+            _clamp(self._library_scroll, 0, maximum)
+        )
+
+    def _library_refresh(self, *, reset_scroll=False):
+        self._library_tiles = []
+        try:
+            self._library_entries = list_library_directory(
+                self._library_dir
+            )
+        except OSError as error:
+            self._library_entries = []
+            self.set_status(
+                f"Не удалось прочитать библиотеку: {error}",
+                error=True, seconds=8.0,
+            )
+        if reset_scroll:
+            self._library_scroll = 0
+        self._library_clamp_scroll()
+        if self._library_selected is not None and not any(
+            entry["path"] == self._library_selected
+            for entry in self._library_entries
+        ):
+            self._library_selected = None
+
+    def _library_go(self, path):
+        try:
+            target = resolve_library_path(path)
+        except ValueError as error:
+            self.set_status(str(error), error=True)
+            return
+        if not target.is_dir():
+            self.set_status(
+                f"Каталог не найден: {project_relative(target)}",
+                error=True,
+            )
+            return
+        self._library_dir = target
+        self._library_selected = None
+        self._library_context = None
+        self._library_refresh(reset_scroll=True)
+
+    def _library_breadcrumbs_items(self):
+        items = [("проект", PROJECT_DIR.resolve())]
+        try:
+            relative = self._library_dir.relative_to(PROJECT_DIR.resolve())
+        except ValueError:
+            return items
+        current = PROJECT_DIR.resolve()
+        for part in relative.parts:
+            current = current / part
+            items.append((part, current))
+        return items
+
+    def _in_library(self, x, y):
+        left, bottom, right, top = self._library_rect()
+        return left <= x <= right and bottom <= y <= top
+
+    def _library_resize_edge_at(self, x, y):
+        left, _bottom, right, top = self._library_rect()
+        return (
+            left <= x <= right
+            and abs(y - top) <= LIBRARY_RESIZE_TOLERANCE
+        )
+
+    def _library_entry_at(self, x, y):
+        for left, bottom, right, top, entry in self._library_tiles:
+            if left <= x <= right and bottom <= y <= top:
+                return entry
+        return None
+
+    def _draw_asset_library(self):
+        left, bottom, right, top = self._library_rect()
+        width = right - left
+        height = top - bottom
+        arcade.draw_lbwh_rectangle_filled(
+            left, bottom, width, height, COL_PANEL
+        )
+        arcade.draw_line(left, bottom, right, bottom, COL_BORDER, 1)
+
+        header_bottom = top - LIBRARY_HEADER_H
+        arcade.draw_lbwh_rectangle_filled(
+            left, header_bottom, width, LIBRARY_HEADER_H, COL_PANEL_ALT
+        )
+        arcade.draw_line(
+            left, header_bottom, right, header_bottom, COL_BORDER, 1
+        )
+
+        active = self._library_resize is not None
+        hover = self._library_resize_edge_at(*self._mouse)
+        arcade.draw_line(
+            left, top, right, top,
+            COL_ACCENT if active or hover else COL_BORDER,
+            3 if active else 1,
+        )
+        if active or hover:
+            center_x = (left + right) / 2
+            for offset in (-18, 0, 18):
+                arcade.draw_line(
+                    center_x + offset, top - 5,
+                    center_x + offset, top + 5,
+                    COL_ACCENT, 2,
+                )
+
+        header_y = header_bottom + LIBRARY_HEADER_H / 2
+        self.text(
+            "АССЕТЫ", left + 12, header_y, COL_MUTED, 11,
+            anchor_y="center", bold=True,
+        )
+        self._draw_library_breadcrumbs(left + 80, header_y)
+        caption = (
+            f"{len(self._library_entries)} · ПКМ — создать · "
+            "двойной клик — открыть"
+        )
+        self.text(
+            self._truncate(caption, max(160, width - 520), 10),
+            right - 12, header_y, COL_DIM, 10,
+            anchor_x="right", anchor_y="center",
+        )
+
+        self._draw_library_tiles(header_bottom)
+
+    def _draw_library_breadcrumbs(self, x, y):
+        self._library_breadcrumbs = []
+        self.text("⌂", x, y, COL_MUTED, 12, anchor_y="center")
+        cursor = x + 17
+        items = self._library_breadcrumbs_items()
+        max_x = self.width - 540
+        for index, (label, path) in enumerate(items):
+            if cursor > max_x:
+                self.text("…", cursor, y, COL_DIM, 11, anchor_y="center")
+                break
+            if index:
+                self.text("›", cursor, y, COL_DIM, 11, anchor_y="center")
+                cursor += 13
+            last = index == len(items) - 1
+            color = COL_TEXT if last else COL_MUTED
+            self.text(label, cursor, y, color, 10, anchor_y="center")
+            label_width = max(18, len(str(label)) * 5.9 + 8)
+            self._library_breadcrumbs.append(
+                (cursor - 3, y - 10, cursor + label_width - 5, y + 10, path)
+            )
+            cursor += label_width
+
+    def _draw_library_tiles(self, body_top):
+        self._library_tiles = []
+        columns = self._library_columns()
+        visible_rows = self._library_visible_rows()
+        self._library_clamp_scroll()
+
+        top = body_top - LIBRARY_PAD
+        start = self._library_scroll * columns
+        limit = columns * visible_rows
+        for offset in range(limit):
+            index = start + offset
+            if index >= len(self._library_entries):
+                break
+            row, column = divmod(offset, columns)
+            entry = self._library_entries[index]
+            tile_left = LIBRARY_PAD + column * (LIBRARY_TILE_W + LIBRARY_GAP)
+            tile_right = tile_left + LIBRARY_TILE_W
+            tile_bottom = (
+                top - row * (LIBRARY_TILE_H + LIBRARY_GAP)
+                - LIBRARY_TILE_H
+            )
+            tile_top = tile_bottom + LIBRARY_TILE_H
+            hover = (
+                tile_left <= self._mouse[0] <= tile_right
+                and tile_bottom <= self._mouse[1] <= tile_top
+            )
+            selected = self._library_selected == entry["path"]
+            if selected:
+                fill = COL_ACCENT_SOFT
+            elif hover:
+                fill = COL_PANEL_HOVER
+            else:
+                fill = COL_PANEL_ALT
+            arcade.draw_lbwh_rectangle_filled(
+                tile_left, tile_bottom, LIBRARY_TILE_W, LIBRARY_TILE_H,
+                fill,
+            )
+            if selected:
+                arcade.draw_lbwh_rectangle_outline(
+                    tile_left, tile_bottom,
+                    LIBRARY_TILE_W, LIBRARY_TILE_H,
+                    COL_SELECT, 2,
+                )
+            self._draw_library_icon(
+                entry,
+                tile_left + LIBRARY_TILE_W / 2,
+                tile_top - 25,
+            )
+            self.text(
+                self._truncate(entry["name"], LIBRARY_TILE_W - 14, 10),
+                tile_left + LIBRARY_TILE_W / 2,
+                tile_bottom + 13,
+                (255, 255, 255) if selected else COL_TEXT,
+                10, anchor_x="center", anchor_y="center",
+            )
+            self._library_tiles.append(
+                (tile_left, tile_bottom, tile_right, tile_top, entry)
+            )
+
+        if not self._library_entries:
+            self.text(
+                "Пусто — ПКМ, чтобы создать файл, или перетащите сюда файлы",
+                LIBRARY_PAD + 4, top - 22, COL_DIM, 11,
+            )
+
+        content_rows = self._library_content_rows()
+        if content_rows > visible_rows:
+            track_x = self.width - 7
+            track_bottom = STATUS_H + 8
+            track_top = body_top - LIBRARY_PAD
+            arcade.draw_line(
+                track_x, track_bottom, track_x, track_top, COL_BORDER, 2
+            )
+            ratio = visible_rows / content_rows
+            maximum = content_rows - visible_rows
+            offset = self._library_scroll / maximum if maximum else 0.0
+            thumb_height = max(18.0, (track_top - track_bottom) * ratio)
+            thumb_bottom = (
+                track_top - thumb_height
+                - (track_top - track_bottom - thumb_height) * offset
+            )
+            arcade.draw_lbwh_rectangle_filled(
+                track_x - 2, thumb_bottom, 5, thumb_height,
+                COL_MUTED,
+            )
+
+    def _draw_library_icon(self, entry, center_x, center_y):
+        kind = entry["kind"]
+        color = LIBRARY_ICON_COLORS.get(
+            kind, LIBRARY_ICON_COLORS["file"]
+        )
+        size = 28.0
+        left = center_x - size / 2
+        bottom = center_y - size / 2
+        arcade.draw_lbwh_rectangle_filled(left, bottom, size, size, color)
+        arcade.draw_lbwh_rectangle_outline(
+            left, bottom, size, size, COL_BORDER, 1
+        )
+        self.text(
+            LIBRARY_ICON_LABELS.get(kind, "·"),
+            center_x, center_y, (250, 250, 252), 8,
+            anchor_x="center", anchor_y="center", bold=True,
+        )
+
+    def _library_press(self, x, y, button, modifiers):
+        if button == arcade.MOUSE_BUTTON_RIGHT:
+            self._open_library_context(x, y)
+            return
+        if button != arcade.MOUSE_BUTTON_LEFT:
+            return
+
+        self._library_context = None
+        if self._library_resize_edge_at(x, y):
+            self._library_resize = {
+                "start_y": y,
+                "start_height": self._library_height,
+            }
+            return
+
+        for left, bottom, right, top, path in self._library_breadcrumbs:
+            if left <= x <= right and bottom <= y <= top:
+                self._library_go(path)
+                return
+
+        entry = self._library_entry_at(x, y)
+        if entry is None:
+            self._library_selected = None
+            return
+
+        self._library_selected = entry["path"]
+        now = time.monotonic()
+        last_time, last_path = self._library_last_click
+        self._library_last_click = (now, entry["path"])
+        if (
+            last_path == entry["path"]
+            and now - last_time <= LIBRARY_DOUBLE_CLICK
+        ):
+            self._library_last_click = (0.0, None)
+            self._library_open(entry)
+            return
+
+        kind_label = LIBRARY_KIND_LABELS.get(entry["kind"], entry["kind"])
+        self.set_status(
+            f"{kind_label}: {project_relative(entry['path'])}",
+            seconds=6.0,
+        )
+
+    def _library_open(self, entry):
+        if entry["is_dir"]:
+            self._library_go(entry["path"])
+            return
+        if entry["kind"] in ("scene", "prefab"):
+            try:
+                document = EditorDocument.load(entry["path"])
+            except Exception as error:
+                self.set_status(
+                    f"Не удалось открыть: {error}", error=True
+                )
+                return
+            self._open_document(document)
+            return
+        self.set_status(
+            f"Файл: {project_relative(entry['path'])}", seconds=6.0
+        )
+
+    def _open_library_context(self, x, y):
+        self._library_refresh()
+        self._library_context = {
+            "x": x,
+            "y": y,
+            "items": [
+                ("Создать скрипт", lambda: self._library_begin_create("script")),
+                (
+                    "Создать компонент",
+                    lambda: self._library_begin_create("component"),
+                ),
+                ("Создать сцену", lambda: self._library_begin_create("scene")),
+                (
+                    "Создать префаб",
+                    lambda: self._library_begin_create("prefab"),
+                ),
+                ("Создать папку", lambda: self._library_begin_create("folder")),
+                None,
+                ("Обновить", self._library_refresh),
+            ],
+        }
+
+    def _library_menu_layout(self):
+        state = self._library_context
+        if state is None:
+            return None
+        row_h = 26
+        separator_h = 9
+        pad = 6
+        width = 198
+        height = pad * 2 + sum(
+            separator_h if item is None else row_h
+            for item in state["items"]
+        )
+        left = _clamp(
+            state["x"], 4, max(4, self.width - width - 4)
+        )
+        bottom = state["y"] - height
+        if bottom < STATUS_H + 4:
+            bottom = state["y"]
+        bottom = _clamp(
+            bottom,
+            STATUS_H + 4,
+            max(STATUS_H + 4, self.height - height - 4),
+        )
+        rows = []
+        separators = []
+        cursor = bottom + height - pad
+        for item in state["items"]:
+            if item is None:
+                separators.append(cursor - separator_h / 2)
+                cursor -= separator_h
+                continue
+            label, action = item
+            row_top = cursor
+            row_bottom = cursor - row_h
+            rows.append((
+                left + 4, row_bottom, left + width - 4, row_top,
+                label, action,
+            ))
+            cursor -= row_h
+        return left, bottom, width, height, rows, separators
+
+    def _draw_library_context(self):
+        layout = self._library_menu_layout()
+        if layout is None:
+            return
+        left, bottom, width, height, rows, separators = layout
+        arcade.draw_lbwh_rectangle_filled(
+            left + 4, bottom - 4, width, height, (0, 0, 0, 90)
+        )
+        arcade.draw_lbwh_rectangle_filled(
+            left, bottom, width, height, COL_PANEL
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left, bottom, width, height, COL_ACCENT, 1
+        )
+        for row_left, row_bottom, row_right, row_top, label, _action in rows:
+            hover = (
+                row_left <= self._mouse[0] <= row_right
+                and row_bottom <= self._mouse[1] <= row_top
+            )
+            if hover:
+                arcade.draw_lbwh_rectangle_filled(
+                    row_left, row_bottom,
+                    row_right - row_left, row_top - row_bottom,
+                    COL_PANEL_HOVER,
+                )
+            self.text(
+                label, row_left + 8, (row_bottom + row_top) / 2,
+                COL_TEXT, 11, anchor_y="center",
+            )
+        for separator_y in separators:
+            arcade.draw_line(
+                left + 8, separator_y, left + width - 8, separator_y,
+                COL_BORDER, 1,
+            )
+
+    def _library_context_press(self, x, y):
+        layout = self._library_menu_layout()
+        if layout is None:
+            return
+        left, bottom, width, height, rows, _separators = layout
+        inside = (
+            left <= x <= left + width
+            and bottom <= y <= bottom + height
+        )
+        if not inside:
+            self._library_context = None
+            return
+        for row_left, row_bottom, row_right, row_top, _label, action in rows:
+            if row_left <= x <= row_right and row_bottom <= y <= row_top:
+                self._library_context = None
+                action()
+                return
+
+    def _library_begin_create(self, kind):
+        if kind == "folder":
+            directory = self._library_dir
+        else:
+            parts = LIBRARY_CREATE_DIRS.get(kind)
+            if parts is None:
+                return
+            directory = PROJECT_DIR.joinpath(*parts)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            default_name = default_library_name(directory, kind)
+        except OSError as error:
+            self.set_status(
+                f"Не удалось подготовить каталог: {error}", error=True
+            )
+            return
+
+        titles = {
+            "script": "Новый скрипт",
+            "component": "Новый компонент",
+            "scene": "Новая сцена",
+            "prefab": "Новый префаб",
+            "folder": "Новая папка",
+        }
+        self._prompt = {
+            "title": titles.get(kind, "Новый файл"),
+            "hint": f"Будет создан: {project_relative(directory)}/",
+            "buffer": default_name,
+            "on_submit": lambda text: self._library_create(
+                kind, directory, text
+            ),
+        }
+
+    def _library_create(self, kind, directory, text):
+        name = str(text).strip()
+        if not name:
+            raise ValueError("Пустое имя")
+        target = create_library_entry(directory, kind, name)
+        self._library_go(directory)
+        self._library_selected = target.resolve()
+        label = (
+            "папка" if kind == "folder"
+            else LIBRARY_KIND_LABELS.get(kind, "файл")
+        )
+        self.set_status(
+            f"Создан {label}: {project_relative(target)}",
+            ok=True, seconds=6.0,
+        )
+
+    def _library_drop(self, x, y, paths):
+        self._library_context = None
+        if not paths:
+            return
+        destination = self._library_dir
+        entry = self._library_entry_at(x, y)
+        if entry is not None and entry["is_dir"]:
+            destination = entry["path"]
+        try:
+            copied = copy_library_entries(destination, paths)
+        except (OSError, ValueError, shutil.Error) as error:
+            self.set_status(
+                f"Не удалось скопировать: {error}",
+                error=True, seconds=8.0,
+            )
+            return
+        if not copied:
+            self.set_status("Нечего копировать", error=True)
+            return
+        self._library_go(destination)
+        names = ", ".join(path.name for path in copied[:3])
+        if len(copied) > 3:
+            names += f" и ещё {len(copied) - 3}"
+        self.set_status(
+            f"Скопировано в {project_relative(destination)}: {names}",
+            ok=True, seconds=6.0,
+        )
+
+    def on_file_drop(self, x, y, paths):
+        if self._in_library(x, y):
+            self._library_drop(x, y, paths)
+            return
+        self.set_status(
+            "Перетащите файлы в библиотеку ассетов внизу",
+            error=True,
+        )
 
     def _draw_hierarchy(self, rect):
         left, bottom, right, top = rect
@@ -2345,6 +3008,7 @@ class SceneEditor(arcade.Window):
         self.doc.save(path_text, force=self._force_save)
         self._force_save = False
         self.set_status(f"Сохранено: {self.doc.title}", ok=True)
+        self._library_refresh()
 
     def _save_current(self):
         try:
@@ -2361,6 +3025,7 @@ class SceneEditor(arcade.Window):
             return
         self._force_save = False
         self.set_status(f"Сохранено: {self.doc.title}", ok=True)
+        self._library_refresh()
 
     def action_test(self):
         """Сохраняет сцену и запускает её в отладочном режиме движка."""
@@ -2394,6 +3059,7 @@ class SceneEditor(arcade.Window):
             )
             return
         self._force_save = False
+        self._library_refresh()
         self._launch_test(target)
 
     def _launch_test(self, path):
@@ -2434,6 +3100,7 @@ class SceneEditor(arcade.Window):
             raise ValueError("Пустой путь")
         relative = self.doc.create_prefab(index, path_text, overwrite=True)
         self.set_status(f"Объект вынесен в префаб: {relative}", ok=True)
+        self._library_refresh()
 
     def action_duplicate(self):
         try:
@@ -2624,6 +3291,22 @@ class SceneEditor(arcade.Window):
         if self._edit is not None:
             self._commit_edit()
 
+        if self._library_context is not None:
+            self._library_context_press(x, y)
+            return
+        if (
+            button == arcade.MOUSE_BUTTON_LEFT
+            and self._library_resize_edge_at(x, y)
+        ):
+            self._library_resize = {
+                "start_y": y,
+                "start_height": self._library_height,
+            }
+            return
+        if self._in_library(x, y):
+            self._library_press(x, y, button, modifiers)
+            return
+
         panel = self._panel_at(x, y)
         resize = (
             self.panels.resize_edge_at(x, y)
@@ -2682,6 +3365,18 @@ class SceneEditor(arcade.Window):
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
         self._mouse = (x, y)
+        if self._library_resize is not None:
+            start_y = self._library_resize["start_y"]
+            start_height = self._library_resize["start_height"]
+            maximum = self._library_max_height()
+            self._library_height = int(_clamp(
+                start_height + (y - start_y),
+                LIBRARY_MIN_H,
+                maximum,
+            ))
+            self.panels.margin_bottom = STATUS_H + self._library_height
+            self._library_clamp_scroll()
+            return
         if self._resize is not None:
             self.panels.resize_to(self._resize, x)
             return
@@ -2728,6 +3423,8 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        if self._library_resize is not None:
+            self._library_resize = None
         if self._resize is not None:
             self._resize = None
         if self._hier_drag is not None and button == arcade.MOUSE_BUTTON_LEFT:
@@ -2789,6 +3486,17 @@ class SceneEditor(arcade.Window):
                 0, max(0, len(self._picker["items"]) - 1),
             )
             self._follow_picker_scroll()
+            return
+        if self._library_context is not None:
+            return
+        if self._in_library(x, y):
+            maximum = max(
+                0,
+                self._library_content_rows() - self._library_visible_rows(),
+            )
+            self._library_scroll = int(_clamp(
+                self._library_scroll - int(scroll_y), 0, maximum
+            ))
             return
         panel = self._panel_at(x, y)
         if panel == PANEL_HIERARCHY:
@@ -3369,6 +4077,10 @@ class SceneEditor(arcade.Window):
 
         if self._help:
             self._help = False
+            return
+        if self._library_context is not None:
+            if key == arcade.key.ESCAPE:
+                self._library_context = None
             return
         if self._component_form is not None:
             self._component_form_key(key, modifiers)
@@ -3985,6 +4697,89 @@ def _run_self_test(window):
                     document.undo()
                 if added_component:
                     document.undo()
+
+    # Библиотека ассетов: нижняя область, прокрутка, выделение,
+    # изменение высоты и контекстное меню создания.
+    library_left, library_bottom, library_right, library_top = (
+        window._library_rect()
+    )
+    check(
+        library_bottom == STATUS_H
+        and library_top == window.panels.margin_bottom,
+        "библиотека ассетов не занимает нижнюю область",
+    )
+    check(
+        window.viewport_rect()[1] == window.panels.margin_bottom,
+        "область мира не учла высоту библиотеки",
+    )
+
+    original_dir = window._library_dir
+    window._draw_asset_library()
+    check(bool(window._library_tiles), "библиотека не показала файлы проекта")
+
+    tile_x = (library_left + library_right) / 2
+    tile_y = library_top - LIBRARY_HEADER_H - 20
+    if window._library_tiles:
+        tile = window._library_tiles[-1]
+        tile_x = (tile[0] + tile[2]) / 2
+        tile_y = (tile[1] + tile[3]) / 2
+        window._library_last_click = (0.0, None)
+        window.on_mouse_press(
+            tile_x, tile_y, arcade.MOUSE_BUTTON_LEFT, 0
+        )
+        check(
+            window._library_selected == tile[4]["path"],
+            "клик по плитке библиотеки не выбрал файл",
+        )
+
+    window._open_library_context(tile_x, tile_y)
+    check(
+        window._library_context is not None,
+        "ПКМ в библиотеке не открыла меню создания",
+    )
+    if window._library_context is not None:
+        layout = window._library_menu_layout()
+        check(layout is not None and bool(layout[4]), "меню создания пустое")
+        window._draw_library_context()
+        window._library_context_press(2, window.height - 2)
+        check(
+            window._library_context is None,
+            "клик вне меню не закрыл меню создания",
+        )
+
+    start_height = window._library_height
+    edge_y = STATUS_H + start_height
+    window.on_mouse_press(
+        window.width / 2, edge_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    window.on_mouse_drag(
+        window.width / 2, edge_y + 30, 0, 30,
+        arcade.MOUSE_BUTTON_LEFT, 0,
+    )
+    window.on_mouse_release(
+        window.width / 2, edge_y + 30, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window._library_height > start_height,
+        "перетаскивание верхнего края не изменило высоту библиотеки",
+    )
+    check(
+        window.panels.margin_bottom
+        == STATUS_H + window._library_height,
+        "высота библиотеки не обновила нижнюю границу панелей",
+    )
+    window._library_height = start_height
+    window.panels.margin_bottom = STATUS_H + start_height
+
+    scripts_dir = PROJECT_DIR / "access" / "scripts"
+    if scripts_dir.is_dir():
+        window._library_go(scripts_dir)
+        window._library_refresh()
+        check(
+            window._library_dir == scripts_dir.resolve(),
+            "библиотека не перешла в каталог скриптов",
+        )
+    window._library_go(original_dir)
 
     return problems
 

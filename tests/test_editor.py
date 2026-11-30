@@ -17,14 +17,24 @@ from editor_model import (
     EditorDocument,
     component_defaults,
     component_defaults_from_path,
+    component_template,
+    copy_library_entries,
+    create_library_entry,
+    default_library_name,
     filter_assets,
     format_component_value,
+    library_kind,
+    list_library_directory,
     make_object,
     make_object_from_form,
     parse_component_value,
     project_relative,
+    resolve_library_path,
     scan_access_assets,
+    script_template,
+    unique_path,
 )
+from config import PROJECT_DIR
 from prefabs import resolve_prefab
 from scene import validate_object_data, validate_scene_hierarchy
 
@@ -964,6 +974,147 @@ class AssetScanTests(EditorTestCase):
         self.assertEqual(filter_assets(paths, "npc py"), ["access/scripts/npc.py"])
         self.assertEqual(filter_assets(paths, "missing"), [])
 
+
+class AssetLibraryTests(EditorTestCase):
+    def test_library_kind_detects_engine_files(self):
+        base = Path(self.directory) / "access"
+        (base / "scripts" / "nested").mkdir(parents=True)
+        (base / "components").mkdir(parents=True)
+        (base / "scenes").mkdir(parents=True)
+        (base / "prefabs").mkdir(parents=True)
+        (base / "resources").mkdir(parents=True)
+
+        self.assertEqual(library_kind(base / "scripts"), "folder")
+        self.assertEqual(library_kind(base / "scripts" / "hero.py"), "script")
+        self.assertEqual(
+            library_kind(base / "components" / "spin.py"), "component"
+        )
+        self.assertEqual(library_kind(base / "scenes" / "level.json"), "scene")
+        self.assertEqual(
+            library_kind(base / "prefabs" / "crate.json"), "prefab"
+        )
+        self.assertEqual(
+            library_kind(base / "resources" / "img.PNG"), "image"
+        )
+        self.assertEqual(library_kind(base / "notes.txt"), "file")
+
+    def test_list_directory_sorts_folders_first(self):
+        root = Path(self.directory)
+        for name in ("b.py", "a.py", "z.txt"):
+            (root / name).write_text("", encoding="utf-8")
+        for name in ("Zeta", "alpha"):
+            (root / name).mkdir()
+        (root / "__pycache__").mkdir()
+        (root / "stale.pyc").write_text("", encoding="utf-8")
+
+        entries = list_library_directory(root)
+
+        self.assertEqual(
+            [entry["name"] for entry in entries],
+            ["alpha", "Zeta", "a.py", "b.py", "z.txt"],
+        )
+        self.assertTrue(entries[0]["is_dir"])
+        self.assertEqual(entries[-1]["kind"], "file")
+
+    def test_create_standard_entries(self):
+        root = Path(self.directory) / "access"
+        scripts = root / "scripts"
+        components = root / "components"
+        scenes = root / "scenes"
+        prefabs = root / "prefabs"
+
+        script = create_library_entry(scripts, "script", "hero")
+        component = create_library_entry(components, "component", "spin")
+        scene = create_library_entry(scenes, "scene", "level")
+        prefab = create_library_entry(prefabs, "prefab", "crate")
+        folder = create_library_entry(root, "folder", "assets")
+
+        self.assertEqual(script.name, "hero.py")
+        self.assertEqual(component.name, "spin.py")
+        self.assertEqual(scene.name, "level.json")
+        self.assertEqual(prefab.name, "crate.json")
+        self.assertTrue(folder.is_dir())
+        self.assertIn("class hero(script)", script.read_text(encoding="utf-8"))
+        self.assertIn(
+            "class spin(Component)", component.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            json.loads(scene.read_text(encoding="utf-8")), []
+        )
+        prefab_data = json.loads(prefab.read_text(encoding="utf-8"))
+        self.assertEqual(prefab_data["object_type"], "dynamic_object")
+
+    def test_create_entry_keeps_names_unique(self):
+        root = Path(self.directory)
+        first = create_library_entry(root, "script", "hero.py")
+        second = create_library_entry(root, "script", "hero.py")
+        third = create_library_entry(root, "script", "hero")
+
+        self.assertEqual(first.name, "hero.py")
+        self.assertEqual(second.name, "hero 2.py")
+        self.assertEqual(third.name, "hero 3.py")
+        self.assertEqual(len({first, second, third}), 3)
+
+    def test_templates_use_file_stem_as_class_name(self):
+        script = script_template("my-script.py")
+        component = component_template("rotate_on_click.py")
+
+        self.assertIn("class my_script(script)", script)
+        self.assertIn("class rotate_on_click(Component)", component)
+        self.assertIn("class _private(script)", script_template("_private.py"))
+        self.assertIn("def update(self):", script)
+
+    def test_default_name_avoids_existing_files(self):
+        root = Path(self.directory)
+        self.assertEqual(default_library_name(root, "script"), "new_script.py")
+        create_library_entry(root, "script", "new_script.py")
+        self.assertEqual(
+            default_library_name(root, "script"), "new_script 2.py"
+        )
+
+    def test_unique_path_handles_folders(self):
+        root = Path(self.directory)
+        (root / "assets").mkdir()
+
+        self.assertEqual(unique_path(root, "assets", keep_suffix=False).name,
+                         "assets 2")
+
+    def test_copy_entries_keeps_source_intact(self):
+        source_root = Path(self.directory) / "source"
+        target_root = Path(self.directory) / "target"
+        source_root.mkdir()
+        (source_root / "note.txt").write_text("hello", encoding="utf-8")
+        (source_root / "sub").mkdir()
+        (source_root / "sub" / "inner.txt").write_text(
+            "inner", encoding="utf-8"
+        )
+
+        copied = copy_library_entries(
+            target_root, [source_root / "note.txt", source_root / "sub"]
+        )
+
+        self.assertEqual(
+            [path.name for path in copied], ["note.txt", "sub"]
+        )
+        self.assertEqual(
+            (target_root / "note.txt").read_text(encoding="utf-8"), "hello"
+        )
+        self.assertTrue((target_root / "sub" / "inner.txt").is_file())
+        self.assertTrue((source_root / "note.txt").is_file())
+
+        again = copy_library_entries(target_root, [source_root / "note.txt"])
+        self.assertEqual(again[0].name, "note 2.txt")
+
+        with self.assertRaises(ValueError):
+            copy_library_entries(source_root, [source_root])
+
+    def test_resolve_library_path_rejects_outside_project(self):
+        with self.assertRaises(ValueError):
+            resolve_library_path(self.directory)
+        self.assertEqual(
+            resolve_library_path("access"),
+            (PROJECT_DIR / "access").resolve(),
+        )
 
 def index_offset(object_type):
     return float(OBJECT_TYPES.index(object_type) * 10)

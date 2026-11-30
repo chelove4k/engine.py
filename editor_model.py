@@ -16,6 +16,7 @@ import ast
 import copy
 import json
 import math
+import shutil
 from pathlib import Path
 
 from collision import polygon_bounds, transform_polygon
@@ -120,6 +121,266 @@ def scan_access_assets(root=None) -> dict:
         "components": sorted_paths(components),
         "images": sorted_paths(images),
     }
+
+
+# -- библиотека ассетов ---------------------------------------------------
+
+LIBRARY_KIND_LABELS = {
+    "folder": "папка",
+    "script": "скрипт",
+    "component": "компонент",
+    "scene": "сцена",
+    "prefab": "префаб",
+    "image": "изображение",
+    "json": "JSON",
+    "file": "файл",
+}
+
+LIBRARY_DEFAULT_NAMES = {
+    "script": "new_script.py",
+    "component": "new_component.py",
+    "scene": "new_scene.json",
+    "prefab": "new_prefab.json",
+    "folder": "new_folder",
+}
+
+LARGE_LIBRARY_LIMIT = 5000
+
+
+def resolve_library_path(path) -> Path:
+    """Абсолютный путь библиотеки, который не выходит за каталог проекта."""
+
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = PROJECT_DIR / candidate
+    candidate = candidate.resolve()
+    try:
+        candidate.relative_to(PROJECT_DIR)
+    except ValueError as error:
+        raise ValueError(
+            f"Путь вне каталога проекта: {candidate}"
+        ) from error
+    return candidate
+
+
+def library_kind(path) -> str:
+    """Тип записи библиотеки по её пути."""
+
+    path = Path(path)
+    if path.is_dir():
+        return "folder"
+    suffix = path.suffix.casefold()
+    if suffix == ".py":
+        return "component" if path.parent.name.casefold() == "components" else "script"
+    if suffix == ".json":
+        parts = {part.casefold() for part in path.parts}
+        if "prefabs" in parts:
+            return "prefab"
+        if "scenes" in parts:
+            return "scene"
+        return "json"
+    if suffix in IMAGE_EXTENSIONS:
+        return "image"
+    return "file"
+
+
+def list_library_directory(directory) -> list[dict]:
+    """Содержимое каталога библиотеки: сначала папки, затем файлы."""
+
+    directory = Path(directory)
+    entries: list[dict] = []
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return entries
+
+    for child in children:
+        if child.name.startswith(".") or child.name.casefold() == "__pycache__":
+            continue
+        try:
+            child = child.resolve()
+            is_dir = child.is_dir()
+            size = 0 if is_dir else child.stat().st_size
+        except OSError:
+            continue
+        if not is_dir and child.suffix.casefold() in {".pyc", ".pyo"}:
+            continue
+        entries.append({
+            "name": child.name,
+            "path": child,
+            "is_dir": is_dir,
+            "kind": "folder" if is_dir else library_kind(child),
+            "size": size,
+        })
+
+    entries.sort(
+        key=lambda item: (
+            not item["is_dir"], item["name"].casefold(), item["name"]
+        )
+    )
+    return entries[:LARGE_LIBRARY_LIMIT]
+
+
+def sanitize_library_name(name, default="new") -> str:
+    """Имя файла или папки без разделителей и запрещённых символов."""
+
+    invalid = frozenset('<>:"/\\|?*')
+    cleaned = "".join(
+        "_" if character in invalid or ord(character) < 32 else character
+        for character in str(name)
+    ).strip().strip(".")
+    return cleaned or default
+
+
+def python_class_name(stem, default="new_object") -> str:
+    """Имя класса, совпадающее по смыслу с именем файла."""
+
+    cleaned = "".join(
+        character if character.isalnum() or character == "_"
+        else "_"
+        for character in str(stem)
+    )
+    if not cleaned or not any(character.isalnum() for character in cleaned):
+        return default
+    if cleaned[0].isdigit():
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def script_template(name) -> str:
+    class_name = python_class_name(Path(str(name)).stem)
+    return (
+        "from pyengine import script\n"
+        "\n"
+        "\n"
+        f"class {class_name}(script):\n"
+        '    """Скрипт объекта."""\n'
+        "\n"
+        "    def start(self):\n"
+        "        pass\n"
+        "\n"
+        "    def update(self):\n"
+        "        pass\n"
+    )
+
+
+def component_template(name) -> str:
+    class_name = python_class_name(Path(str(name)).stem)
+    return (
+        "from pyengine import Component\n"
+        "\n"
+        "\n"
+        f"class {class_name}(Component):\n"
+        '    """Поведение объекта. Параметры — атрибуты класса."""\n'
+        "\n"
+        "    speed = 1.0\n"
+        "\n"
+        "    def update(self):\n"
+        "        pass\n"
+    )
+
+
+def unique_path(directory, name, *, keep_suffix=True) -> Path:
+    """Свободный путь в каталоге: ``name``, затем ``name 2`` и далее."""
+
+    directory = Path(directory)
+    name = sanitize_library_name(name)
+    target = directory / name
+    if not target.exists():
+        return target
+
+    if keep_suffix and target.suffix:
+        stem = target.stem
+        suffix = target.suffix
+    else:
+        stem = name
+        suffix = ""
+    for index in range(2, 10000):
+        candidate = directory / f"{stem} {index}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise ValueError(f"Не удалось подобрать свободное имя для {name}")
+
+
+def default_library_name(directory, kind) -> str:
+    """Свободное имя по умолчанию для нового элемента библиотеки."""
+
+    base = LIBRARY_DEFAULT_NAMES.get(kind, "new_file")
+    return unique_path(
+        directory, base, keep_suffix=kind != "folder"
+    ).name
+
+
+def _with_extension(name, extension) -> str:
+    path = Path(name)
+    if path.suffix.casefold() == extension:
+        return name
+    if path.suffix:
+        name = path.stem
+    return f"{name}{extension}"
+
+
+def create_library_entry(directory, kind, name) -> Path:
+    """Создаёт стандартный файл движка и возвращает его путь.
+
+    ``kind`` — ``script``, ``component``, ``scene``, ``prefab`` или
+    ``folder``.  Имя класса в шаблоне совпадает с именем файла.
+    """
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    if kind == "folder":
+        target = unique_path(directory, name, keep_suffix=False)
+        target.mkdir(parents=True, exist_ok=False)
+        return target
+
+    if kind == "script":
+        target = unique_path(directory, _with_extension(name, ".py"))
+        content = script_template(target.name)
+    elif kind == "component":
+        target = unique_path(directory, _with_extension(name, ".py"))
+        content = component_template(target.name)
+    elif kind == "scene":
+        target = unique_path(directory, _with_extension(name, ".json"))
+        content = json.dumps([], ensure_ascii=False, indent=2) + "\n"
+    elif kind == "prefab":
+        target = unique_path(directory, _with_extension(name, ".json"))
+        data = make_object("dynamic_object", python_class_name(target.stem))
+        content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    else:
+        raise ValueError(f"Неизвестный тип файла: {kind!r}")
+
+    target.write_text(content, encoding="utf-8", newline="\n")
+    return target
+
+
+def copy_library_entries(directory, sources) -> list[Path]:
+    """Копирует перетащенные файлы и папки в каталог библиотеки."""
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for source in sources:
+        source = Path(source).expanduser()
+        if source.is_dir():
+            try:
+                directory.resolve().relative_to(source.resolve())
+            except ValueError:
+                pass
+            else:
+                raise ValueError(
+                    f"Нельзя скопировать папку внутрь себя: {source}"
+                )
+            target = unique_path(directory, source.name, keep_suffix=False)
+            shutil.copytree(source, target)
+        elif source.is_file():
+            target = unique_path(directory, source.name)
+            shutil.copy2(source, target)
+        else:
+            continue
+        copied.append(target)
+    return copied
 
 
 # Значения по умолчанию читаются из тела класса компонента, а не исполнением
