@@ -155,7 +155,8 @@ Arcade Window + Stream (после WELCOME)
     `_update_debug_camera()` и `_debug_toggle_console()` перехватывают ввод,
     `_debug_execute()` разбирает команды, а `_poll_debug_console()` читает
     ответы `Stream` из `console_out_stream`; `_draw_debug_overlay()` рисует
-    журнал и строку ввода.
+    журнал и строку ввода. Колесо над панелью консоли листает журнал, над
+    сценой — меняет масштаб и при необходимости включает свободную камеру.
 - `ManagedQueue` и наследники (`RenderInQueue`, `MainInQueue`,
   `ProccesInQueue` и т.д.) — тонкие обёртки над `multiprocessing.Queue`.
 - `tact_counter()` — часы одиночной игры: публикует `tick` и `time`.
@@ -351,7 +352,8 @@ Arcade Window + Stream (после WELCOME)
 команды с кавычками, не ломая обратные слэши Windows; `build_debug_command()`
 собирает `render.py --mode solo --scene … --debug --no-console`;
 `format_response()` переводит ответы `Stream` (`scene`, `clear`, `stats`) в
-строки журнала.
+строки журнала; `console_panel_rect()`/`point_in_rect()` дают общую геометрию
+панели для отрисовки и попадания колеса мыши.
 
 ### `editor.py` — визуальный редактор сцен и префабов
 

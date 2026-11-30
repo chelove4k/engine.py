@@ -49,6 +49,7 @@ DEBUG_MOVE_KEYS = frozenset({
     "W", "A", "S", "D", "LEFT", "RIGHT", "UP", "DOWN",
 })
 DEBUG_CAMERA_SPEED = 420.0
+DEBUG_WHEEL_ZOOM = 1.15
 DEBUG_MIN_ZOOM = 0.02
 DEBUG_MAX_ZOOM = 32.0
 DEBUG_REQUEST_TIMEOUT = 15.0
@@ -860,17 +861,23 @@ class Game(arcade.Window):
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
         debug = getattr(self, "debug", False)
         console = getattr(self, "_debug_console", None)
-        if debug and console is not None and console.open:
+        # Колесо над самой панелью листает журнал, а над игрой — управляет
+        # камерой.  Иначе открытая консоль «съедала» бы зум, хотя курсор
+        # находится над сценой.
+        if debug and self._debug_console_hit_test(x, y):
             if scroll_y:
                 amount = int(scroll_y * 3) or (1 if scroll_y > 0 else -1)
                 console.scroll_by(amount)
             return
-        if debug and getattr(self, "_debug_free_cam", False):
-            if scroll_y:
-                zoom = float(self.camera.zoom) * (1.1 ** scroll_y)
-                self.camera.zoom = max(
-                    DEBUG_MIN_ZOOM, min(DEBUG_MAX_ZOOM, zoom)
-                )
+        if debug and scroll_y:
+            # Колесо всегда работает как масштаб отладочной камеры, даже если
+            # свободную камеру ещё не включили вручную.
+            if not getattr(self, "_debug_free_cam", False):
+                self._debug_toggle_free_camera(True)
+            zoom = float(self.camera.zoom) * (DEBUG_WHEEL_ZOOM ** scroll_y)
+            self.camera.zoom = max(
+                DEBUG_MIN_ZOOM, min(DEBUG_MAX_ZOOM, zoom)
+            )
             return
         self._flush_mouse_motion()
         self._send_mouse_event("mouse_scroll", x, y, scroll_x=scroll_x, scroll_y=scroll_y)
@@ -1229,6 +1236,15 @@ class Game(arcade.Window):
         if console is not None:
             console.write(text, kind)
 
+    def _debug_console_hit_test(self, x, y):
+        """Попадает ли курсор в открытую панель мини-консоли."""
+
+        console = getattr(self, "_debug_console", None)
+        if console is None or not console.open:
+            return False
+        rect = debug_tools.console_panel_rect(self.width, self.height)
+        return debug_tools.point_in_rect(x, y, rect)
+
     def _debug_text(
         self, value, x, y, color, size,
         anchor_x="left", anchor_y="top", bold=False,
@@ -1340,13 +1356,13 @@ class Game(arcade.Window):
         elif key == arcade.key.DOWN:
             console.history_next()
         elif key == arcade.key.PAGEUP:
-            console.scroll_by(5)
+            console.scroll_by(max(1, console.visible))
         elif key == arcade.key.PAGEDOWN:
-            console.scroll_by(-5)
+            console.scroll_by(-max(1, console.visible))
         elif key == arcade.key.HOME:
-            console.scroll_by(len(console.lines))
+            console.scroll_top()
         elif key == arcade.key.END:
-            console.scroll_by(-len(console.lines))
+            console.scroll_bottom()
         elif key == arcade.key.L and modifiers & arcade.key.MOD_CTRL:
             console.clear()
 
@@ -2254,10 +2270,9 @@ class Game(arcade.Window):
         self.gui_camera.use()
 
         if console.open:
-            panel_height = min(320.0, max(180.0, height * 0.45))
-            left = 10.0
-            bottom = 10.0
-            panel_width = max(100.0, width - 20.0)
+            left, bottom, panel_width, panel_height = (
+                debug_tools.console_panel_rect(width, height)
+            )
             arcade.draw_lbwh_rectangle_filled(
                 left, bottom, panel_width, panel_height, DEBUG_PANEL
             )
@@ -2266,22 +2281,29 @@ class Game(arcade.Window):
                 (80, 100, 120, 220), 1,
             )
 
+            header = 28.0
+            line_height = 17.0
+            input_bottom = bottom + 26.0
+            input_height = 26.0
+            content_top = bottom + panel_height - header
+            content_bottom = input_bottom + input_height + 8.0
+            visible = max(
+                1, int(max(0.0, content_top - content_bottom) / line_height)
+            )
+            # Прокрутка не должна оставлять в панели меньше одной страницы
+            # и не должна заходить под строку ввода.
+            console.clamp_scroll(visible)
+
             scroll = (
                 f" · прокрутка {console.scroll}" if console.scroll else ""
             )
             self._debug_text(
                 f"КОНСОЛЬ · {len(console.lines)} строк{scroll}",
-                left + 12, bottom + panel_height - 14,
+                left + 12, bottom + panel_height - 10,
                 DEBUG_MUTED, 11, anchor_y="top", bold=True,
             )
 
-            line_height = 17.0
-            footer = 30.0
-            header = 26.0
-            visible = max(
-                1, int((panel_height - header - footer) / line_height)
-            )
-            y = bottom + panel_height - header
+            y = content_top
             for kind, text in console.tail(visible):
                 self._debug_text(
                     text, left + 12, y,
@@ -2291,7 +2313,7 @@ class Game(arcade.Window):
                 y -= line_height
 
             arcade.draw_lbwh_rectangle_filled(
-                left + 8, bottom + 20, panel_width - 16, 26,
+                left + 8, input_bottom, panel_width - 16, input_height,
                 (24, 30, 39, 255),
             )
             max_characters = max(8, int((panel_width - 40) / (12 * 0.56)))
@@ -2300,13 +2322,14 @@ class Game(arcade.Window):
                 input_text = input_text[-max_characters:]
             self._debug_text(
                 "> " + input_text + "▏",
-                left + 14, bottom + 33, (255, 255, 255), 12,
-                anchor_y="center",
+                left + 14, input_bottom + input_height / 2,
+                (255, 255, 255), 12, anchor_y="center",
             )
             self._debug_text(
                 "Enter — выполнить · ↑/↓ — история · "
                 "PgUp/PgDn — журнал · Esc — закрыть",
-                left + 12, bottom + 7, DEBUG_MUTED, 9,
+                left + 12, bottom + 12, DEBUG_MUTED, 9,
+                anchor_y="bottom",
             )
         else:
             hint = "F2 — свободная камера · F3 — консоль"
@@ -2320,7 +2343,8 @@ class Game(arcade.Window):
 
         if getattr(self, "_debug_free_cam", False):
             self._debug_text(
-                "СВОБОДНАЯ КАМЕРА · WASD/стрелки · колесо · СКМ/ПКМ",
+                "СВОБОДНАЯ КАМЕРА · WASD/стрелки · колесо — масштаб · "
+                "СКМ/ПКМ — панорама",
                 width - 10, height - 28, DEBUG_ACCENT, 11,
                 anchor_x="right", anchor_y="center", bold=True,
             )

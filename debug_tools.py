@@ -16,6 +16,36 @@ from pathlib import Path
 DEFAULT_MAX_LINES = 200
 DEFAULT_MAX_HISTORY = 100
 
+# Геометрия панели мини-консоли.  Храним её здесь, чтобы отрисовка и
+# попадание колеса мыши в панель считались по одним и тем же числам.
+CONSOLE_PANEL_MARGIN = 10.0
+CONSOLE_PANEL_MIN_WIDTH = 100.0
+CONSOLE_PANEL_MIN_HEIGHT = 180.0
+CONSOLE_PANEL_MAX_HEIGHT = 320.0
+CONSOLE_PANEL_HEIGHT_RATIO = 0.45
+
+
+def console_panel_rect(width, height):
+    """Возвращает ``(left, bottom, width, height)`` панели консоли."""
+
+    width = float(width)
+    height = float(height)
+    panel_width = max(
+        CONSOLE_PANEL_MIN_WIDTH, width - CONSOLE_PANEL_MARGIN * 2
+    )
+    panel_height = min(
+        CONSOLE_PANEL_MAX_HEIGHT,
+        max(CONSOLE_PANEL_MIN_HEIGHT, height * CONSOLE_PANEL_HEIGHT_RATIO),
+    )
+    return CONSOLE_PANEL_MARGIN, CONSOLE_PANEL_MARGIN, panel_width, panel_height
+
+
+def point_in_rect(x, y, rect):
+    """Проверяет, лежит ли точка внутри ``(left, bottom, width, height)``."""
+
+    left, bottom, width, height = rect
+    return left <= x <= left + width and bottom <= y <= bottom + height
+
 
 def split_command(text):
     """Разбивает строку команды на токены с поддержкой кавычек.
@@ -73,6 +103,8 @@ class DebugConsole:
         self.lines = deque(maxlen=self.max_lines)
         self.history = []
         self.scroll = 0
+        # Сколько строк реально помещается в панели; выставляет отрисовка.
+        self.visible = 1
         self._history_index = None
 
     def write(self, text, kind="info"):
@@ -141,12 +173,39 @@ class DebugConsole:
         maximum = max(0, len(self.lines) - 1)
         self.scroll = max(0, min(maximum, self.scroll + int(amount)))
 
+    def clamp_scroll(self, visible=None):
+        """Не даёт прокрутке увести за верх журнала больше одной страницы.
+
+        ``scroll`` измеряется в строках от конца.  Если разрешить ему дойти
+        до ``len(lines) - 1``, в панели останется одна строка и верхние
+        строки «съедятся».  Поэтому максимум — ``len(lines) - visible``:
+        наверху всегда видна полная страница.
+        """
+
+        if visible is not None:
+            self.visible = max(1, int(visible))
+        maximum = max(0, len(self.lines) - max(1, self.visible))
+        self.scroll = max(0, min(maximum, self.scroll))
+        return maximum
+
+    def scroll_top(self):
+        """Показывает самую старую полную страницу журнала."""
+
+        self.scroll = max(0, len(self.lines) - max(1, self.visible))
+
+    def scroll_bottom(self):
+        """Возвращает журнал к последним строкам."""
+
+        self.scroll = 0
+
     def tail(self, count):
         """Возвращает ``count`` строк с учётом прокрутки, старые сверху."""
 
         count = max(0, int(count))
         if not count:
             return []
+        # Прокрутка не должна оставлять в панели меньше одной страницы.
+        self.clamp_scroll(count)
         end = len(self.lines) - self.scroll
         if end <= 0:
             return []

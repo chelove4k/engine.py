@@ -5,8 +5,10 @@ from pathlib import Path
 from debug_tools import (
     DebugConsole,
     build_debug_command,
+    console_panel_rect,
     format_response,
     parse_command,
+    point_in_rect,
     split_command,
 )
 
@@ -105,11 +107,40 @@ class DebugConsoleTests(unittest.TestCase):
             ["5", "6", "7"],
         )
         console.scroll_by(100)
-        self.assertEqual(console.scroll, 9)
-        self.assertEqual([line for _kind, line in console.tail(2)], ["0"])
+        # Наверху остаётся полная страница, а не одна последняя строка.
+        self.assertEqual(
+            [line for _kind, line in console.tail(2)], ["0", "1"]
+        )
+        self.assertEqual(console.scroll, 8)
         console.scroll_by(-100)
         self.assertEqual(console.scroll, 0)
         self.assertEqual([line for _kind, line in console.tail(2)], ["8", "9"])
+
+    def test_tail_keeps_full_page_at_the_top(self):
+        console = DebugConsole()
+        for index in range(10):
+            console.write(str(index))
+        console.scroll_by(100)
+        self.assertEqual(
+            [line for _kind, line in console.tail(4)],
+            ["0", "1", "2", "3"],
+        )
+        self.assertEqual(console.scroll, 6)
+
+    def test_scroll_top_and_bottom_use_visible_page(self):
+        console = DebugConsole()
+        for index in range(10):
+            console.write(str(index))
+        console.visible = 3
+        console.scroll_top()
+        self.assertEqual(
+            [line for _kind, line in console.tail(3)], ["0", "1", "2"]
+        )
+        console.scroll_bottom()
+        self.assertEqual(console.scroll, 0)
+        self.assertEqual(
+            [line for _kind, line in console.tail(3)], ["7", "8", "9"]
+        )
 
     def test_clear_and_toggle(self):
         console = DebugConsole()
@@ -120,6 +151,27 @@ class DebugConsoleTests(unittest.TestCase):
         self.assertEqual(console.scroll, 0)
         console.clear()
         self.assertEqual(len(console.lines), 0)
+
+
+class ConsolePanelGeometryTests(unittest.TestCase):
+    def test_panel_fits_window_with_margins(self):
+        left, bottom, width, height = console_panel_rect(1280, 720)
+        self.assertEqual((left, bottom), (10.0, 10.0))
+        self.assertEqual(width, 1260.0)
+        self.assertEqual(height, 320.0)
+
+    def test_panel_height_has_limits(self):
+        self.assertEqual(console_panel_rect(800, 200)[3], 180.0)
+        self.assertEqual(console_panel_rect(800, 4000)[3], 320.0)
+
+    def test_panel_width_has_minimum(self):
+        self.assertEqual(console_panel_rect(80, 600)[2], 100.0)
+
+    def test_point_in_rect(self):
+        rect = console_panel_rect(1280, 720)
+        self.assertTrue(point_in_rect(640, 100, rect))
+        self.assertFalse(point_in_rect(640, 600, rect))
+        self.assertTrue(point_in_rect(10, 10, rect))
 
 
 class BuildDebugCommandTests(unittest.TestCase):
