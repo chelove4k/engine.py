@@ -29,7 +29,11 @@ from debug_tools import build_debug_command
 from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
+    PANEL_HIERARCHY,
+    PANEL_INSPECTOR,
+    PANEL_WIDTHS,
     EditorDocument,
+    PanelLayout,
     filter_assets,
     make_object_from_form,
     project_relative,
@@ -41,8 +45,8 @@ WINDOW_TITLE = "pyengine · редактор сцен"
 WINDOW_WIDTH = 1500
 WINDOW_HEIGHT = 900
 
-HIER_W = 250
-INSP_W = 340
+HIER_W = PANEL_WIDTHS[PANEL_HIERARCHY]
+INSP_W = PANEL_WIDTHS[PANEL_INSPECTOR]
 TOOLBAR_H = 46
 STATUS_H = 26
 ROW_H = 23
@@ -90,6 +94,8 @@ SHORTCUTS = [
     ("L", "подписи выделения"),
     ("Клик по полю инспектора", "правка, Enter — применить"),
     ("Средний клик по полю", "сбросить override префаба"),
+    ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
+    ("Кнопка в заголовке", "открепить / вернуть панель"),
     ("F1 / ?", "эта справка"),
 ]
 
@@ -171,6 +177,13 @@ class SceneEditor(arcade.Window):
         self.cam_zoom = 1.0
         self._make_cameras()
 
+        self.panels = PanelLayout(
+            self.width,
+            self.height,
+            margin_top=TOOLBAR_H,
+            margin_bottom=STATUS_H,
+        )
+
         self._texts: dict = {}
         self._textures: dict = {}
         self._fallback = arcade.make_soft_square_texture(
@@ -193,6 +206,7 @@ class SceneEditor(arcade.Window):
         self._drag = None
         self._pan = None
         self._box = None
+        self._panel_drag = None
         self._edit = None
         self._prompt = None
         self._picker = None
@@ -296,7 +310,7 @@ class SceneEditor(arcade.Window):
         )
 
     def viewport_rect(self):
-        return (HIER_W, STATUS_H, self.width - INSP_W, self.height - TOOLBAR_H)
+        return self.panels.viewport_rect()
 
     def in_viewport(self, x, y):
         left, bottom, right, top = self.viewport_rect()
@@ -499,9 +513,13 @@ class SceneEditor(arcade.Window):
         self.gui_camera.use()
         self._draw_chrome()
         self._draw_toolbar()
-        self._draw_hierarchy()
-        self._draw_inspector()
+        for name in self.panels.docked_panels():
+            self._draw_panel(name, self._panel_rect(name))
         self._draw_labels()
+        for name in self.panels.floating_panels():
+            rect = self._panel_rect(name)
+            self._draw_floating_frame(rect)
+            self._draw_panel(name, rect)
         self._draw_status()
         if self._picker is not None:
             self._draw_picker()
@@ -528,6 +546,11 @@ class SceneEditor(arcade.Window):
         if self._exit_after_draw:
             self._exit_after_draw = False
             arcade.exit()
+
+    def on_resize(self, width, height):
+        panels = getattr(self, "panels", None)
+        if panels is not None:
+            panels.resize(width, height)
 
     def _draw_world(self):
         self.world_camera.position = (self.cam_x, self.cam_y)
@@ -627,17 +650,13 @@ class SceneEditor(arcade.Window):
         arcade.draw_lbwh_rectangle_filled(0, panel_top, width, TOOLBAR_H, COL_PANEL)
         arcade.draw_line(0, panel_top, width, panel_top, COL_BORDER, 1)
 
-        arcade.draw_lbwh_rectangle_filled(
-            0, panel_bottom, HIER_W, panel_top - panel_bottom, COL_PANEL
-        )
-        arcade.draw_line(HIER_W, panel_bottom, HIER_W, panel_top, COL_BORDER, 1)
-
-        arcade.draw_lbwh_rectangle_filled(
-            width - INSP_W, panel_bottom, INSP_W, panel_top - panel_bottom, COL_PANEL
-        )
-        arcade.draw_line(
-            width - INSP_W, panel_bottom, width - INSP_W, panel_top, COL_BORDER, 1
-        )
+        for name in self.panels.docked_panels():
+            left, bottom, right, top = self._panel_rect(name)
+            arcade.draw_lbwh_rectangle_filled(
+                left, bottom, right - left, top - bottom, COL_PANEL
+            )
+            border_x = right if left <= 0 else left
+            arcade.draw_line(border_x, bottom, border_x, top, COL_BORDER, 1)
 
         arcade.draw_lbwh_rectangle_filled(0, 0, width, STATUS_H, COL_PANEL)
         arcade.draw_line(0, STATUS_H, width, STATUS_H, COL_BORDER, 1)
@@ -711,16 +730,103 @@ class SceneEditor(arcade.Window):
             )
             x += button_width + 6
 
-    def _draw_hierarchy(self):
-        width, height = self.width, self.height
-        panel_top = height - TOOLBAR_H
-        list_top = panel_top - HEADER_H
-        list_bottom = STATUS_H + 4
+    # -- панели и их заголовки -------------------------------------------
+
+    def _panel_rect(self, name):
+        return self.panels.rect(name)
+
+    @staticmethod
+    def _panel_button_rect(rect):
+        _left, _bottom, right, top = rect
+        size = 18.0
+        center_y = top - HEADER_H / 2
+        return (
+            right - size - 6,
+            center_y - size / 2,
+            right - 6,
+            center_y + size / 2,
+        )
+
+    def _draw_floating_frame(self, rect):
+        left, bottom, right, top = rect
+        width = right - left
+        height = top - bottom
+        arcade.draw_lbwh_rectangle_filled(
+            left + 6, bottom - 6, width, height, (0, 0, 0, 90)
+        )
+        arcade.draw_lbwh_rectangle_filled(
+            left, bottom, width, height, COL_PANEL
+        )
+        arcade.draw_lbwh_rectangle_filled(
+            left, top - HEADER_H, width, HEADER_H, COL_PANEL_ALT
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left, bottom, width, height, COL_BORDER, 1
+        )
+        arcade.draw_line(
+            left, top - HEADER_H, right, top - HEADER_H, COL_BORDER, 1
+        )
+
+    def _draw_panel_button(self, name, rect):
+        button = self._panel_button_rect(rect)
+        bx, by, br, bt = button
+        hover = bx <= self._mouse[0] <= br and by <= self._mouse[1] <= bt
+        fill = COL_PANEL_HOVER if hover else COL_PANEL_ALT
+        color = COL_TEXT if hover else COL_MUTED
+        arcade.draw_lbwh_rectangle_filled(
+            bx, by, br - bx, bt - by, fill
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            bx, by, br - bx, bt - by, COL_BORDER, 1
+        )
+        cx = (bx + br) / 2
+        cy = (by + bt) / 2
+        if self.panels.is_docked(name):
+            # «Открепить»: два смещённых окошка.
+            arcade.draw_lbwh_rectangle_outline(
+                cx - 5, cy - 1, 7, 6, color, 1
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                cx - 1, cy - 4, 7, 6, color, 1
+            )
+        else:
+            # «Вернуть в док»: окно с полосой у края.
+            arcade.draw_lbwh_rectangle_outline(
+                cx - 5, cy - 4, 10, 8, color, 1
+            )
+            arcade.draw_line(cx - 1, cy - 4, cx - 1, cy + 4, color, 1)
+
+    def _draw_panel_header(self, name, rect):
+        left, _bottom, right, top = rect
+        title = "ОБЪЕКТЫ" if name == PANEL_HIERARCHY else "ИНСПЕКТОР"
+        self.text(title, left + 12, top - 12, COL_MUTED, 11, bold=True)
+        if name == PANEL_HIERARCHY:
+            caption = str(self.doc.object_count())
+        else:
+            caption = "префаб" if self.doc.is_prefab else "сцена"
+        self.text(
+            caption, right - 34, top - 12, COL_DIM, 10,
+            anchor_x="right",
+        )
+        self._draw_panel_button(name, rect)
+        arcade.draw_line(
+            left, top - HEADER_H, right, top - HEADER_H, COL_BORDER, 1
+        )
+
+    def _draw_panel(self, name, rect):
+        self._draw_panel_header(name, rect)
+        if name == PANEL_HIERARCHY:
+            self._draw_hierarchy(rect)
+        else:
+            self._draw_inspector(rect)
+
+    def _draw_hierarchy(self, rect):
+        left, bottom, right, top = rect
+        width = right - left
+        list_top = top - HEADER_H
+        list_bottom = bottom + 4
 
         count = self.doc.object_count()
-        self.text("ОБЪЕКТЫ", 12, panel_top - 12, COL_MUTED, 11, bold=True)
-        self.text(str(count), HIER_W - 12, panel_top - 12, COL_MUTED, 11, anchor_x="right")
-
         visible = max(1, int((list_top - list_bottom) // ROW_H))
         max_scroll = max(0, count - visible)
         self._hier_scroll = _clamp(self._hier_scroll, 0, max_scroll)
@@ -732,8 +838,10 @@ class SceneEditor(arcade.Window):
                 break
             row_top = list_top - row * ROW_H
             row_bottom = row_top - ROW_H
+            if row_bottom < bottom:
+                break
             hover = (
-                0 <= self._mouse[0] <= HIER_W
+                left <= self._mouse[0] <= right
                 and row_bottom <= self._mouse[1] <= row_top
             )
             if index in self.doc.selection:
@@ -743,11 +851,11 @@ class SceneEditor(arcade.Window):
             else:
                 fill = COL_PANEL_ALT if row % 2 else COL_PANEL
             arcade.draw_lbwh_rectangle_filled(
-                4, row_bottom + 1, HIER_W - 8, ROW_H - 2, fill
+                left + 4, row_bottom + 1, width - 8, ROW_H - 2, fill
             )
 
             self.text(
-                str(index + 1), 12, (row_top + row_bottom) / 2,
+                str(index + 1), left + 12, (row_top + row_bottom) / 2,
                 COL_DIM, 10, anchor_y="center",
             )
             combined = self.doc.label(index)
@@ -755,8 +863,8 @@ class SceneEditor(arcade.Window):
             if subtitle and subtitle != combined:
                 combined = f"{combined} · {subtitle}"
             self.text(
-                self._truncate(combined, HIER_W - 46, 12),
-                34, (row_top + row_bottom) / 2,
+                self._truncate(combined, width - 46, 12),
+                left + 34, (row_top + row_bottom) / 2,
                 COL_TEXT, 12, anchor_y="center",
             )
             self._hier_rows.append((row_bottom, row_top, index))
@@ -773,7 +881,7 @@ class SceneEditor(arcade.Window):
                 * self._hier_scroll / max_scroll
             )
             arcade.draw_lbwh_rectangle_filled(
-                HIER_W - 6, track_top - thumb_height - offset, 3, thumb_height,
+                right - 6, track_top - thumb_height - offset, 3, thumb_height,
                 COL_BORDER,
             )
 
@@ -931,16 +1039,11 @@ class SceneEditor(arcade.Window):
         return rows
 
 
-    def _draw_inspector(self):
-        width, height = self.width, self.height
-        panel_top = height - TOOLBAR_H
-        left = width - INSP_W
-        kind = "префаб" if self.doc.is_prefab else "сцена"
+    def _draw_inspector(self, rect):
+        left, bottom, right, top = rect
+        width = right - left
 
-        self.text("ИНСПЕКТОР", left + 12, panel_top - 12, COL_MUTED, 11, bold=True)
-        self.text(kind, width - 12, panel_top - 12, COL_DIM, 10, anchor_x="right")
-
-        y = panel_top - HEADER_H
+        y = top - HEADER_H
         self._insp_rows = []
 
         if not self.doc.selection:
@@ -968,13 +1071,13 @@ class SceneEditor(arcade.Window):
         for row in rows:
             row_top = y
             row_bottom = y - ROW_H
-            if row_bottom < STATUS_H:
+            if row_bottom < bottom + 4:
                 break
             editable = (
                 row["apply"] is not None or row.get("on_pick") is not None
             )
             hovered = (
-                left <= self._mouse[0] <= width
+                left <= self._mouse[0] <= right
                 and row_bottom <= self._mouse[1] <= row_top
             )
             editing = (
@@ -989,7 +1092,7 @@ class SceneEditor(arcade.Window):
             else:
                 fill = COL_PANEL_ALT if len(self._insp_rows) % 2 else COL_PANEL
             arcade.draw_lbwh_rectangle_filled(
-                left + 6, row_bottom + 1, INSP_W - 12, ROW_H - 2, fill
+                left + 6, row_bottom + 1, width - 12, ROW_H - 2, fill
             )
 
             label_x = left + 14
@@ -1009,11 +1112,11 @@ class SceneEditor(arcade.Window):
                 value_text = self._edit["buffer"] + "▏"
             else:
                 value_color = COL_TEXT if editable else COL_DIM
-                value_text = self._truncate(row["value"], INSP_W - 140, 11)
+                value_text = self._truncate(row["value"], width - 140, 11)
             if editable and not editing:
                 value_color = COL_SELECT
             self.text(
-                value_text, width - 14, center, value_color, 11,
+                value_text, right - 14, center, value_color, 11,
                 anchor_x="right", anchor_y="center",
             )
             self._insp_rows.append((row_bottom, row_top, row))
@@ -1021,7 +1124,7 @@ class SceneEditor(arcade.Window):
 
         self.text(
             f"#{index + 1} · {self.doc.object_type(index)}",
-            left + 12, STATUS_H + 12, COL_DIM, 10,
+            left + 12, bottom + 12, COL_DIM, 10,
         )
 
     def _draw_labels(self):
@@ -1050,7 +1153,7 @@ class SceneEditor(arcade.Window):
             text = self._status_text
             color = self._status_color
         else:
-            text = "ЛКМ — выбрать · СКМ — панорама · колесо — масштаб · F1 — справка"
+            text = "ЛКМ — выбрать · СКМ — камера · колесо — масштаб · F1 — справка"
             color = COL_MUTED
         self.text(self._truncate(text, width - 320, 11), 12, STATUS_H / 2, color, 11, anchor_y="center")
 
@@ -1082,7 +1185,7 @@ class SceneEditor(arcade.Window):
         for keys, description in SHORTCUTS:
             self.text(keys, left + 24, y, COL_SELECT, 11)
             self.text(description, left + 250, y, COL_TEXT, 11)
-            y -= 24
+            y -= 22
         self.text(
             "Любая клавиша — закрыть", left + 24, bottom + 16, COL_DIM, 11
         )
@@ -2118,19 +2221,16 @@ class SceneEditor(arcade.Window):
         if self._edit is not None:
             self._commit_edit()
 
+        panel = self._panel_at(x, y)
+        if panel is not None:
+            self._panel_press(panel, x, y, button, modifiers)
+            return
+
         for (left, bottom, right, top), action, enabled in self._buttons:
             if left <= x <= right and bottom <= y <= top:
                 if enabled:
                     action()
                 return
-
-        if self._in_hierarchy(x, y):
-            self._hierarchy_press(x, y, modifiers)
-            return
-
-        if self._in_inspector(x, y):
-            self._inspector_press(x, y, button)
-            return
 
         if not self.in_viewport(x, y):
             return
@@ -2172,6 +2272,9 @@ class SceneEditor(arcade.Window):
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
         self._mouse = (x, y)
+        if self._panel_drag is not None:
+            self._panel_drag_move(x, y)
+            return
         if self._pan is not None:
             # ``dx``/``dy`` — смещение с прошлого события, а не с момента
             # захвата.  Если считать камеру от них, она будет дёргаться назад
@@ -2202,6 +2305,11 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        if (
+            self._panel_drag is not None
+            and button == arcade.MOUSE_BUTTON_LEFT
+        ):
+            self._panel_release()
         self._pan = None
         self._drag = None
         if self._box is not None:
@@ -2252,8 +2360,11 @@ class SceneEditor(arcade.Window):
             )
             self._follow_picker_scroll()
             return
-        if self._in_hierarchy(x, y):
+        panel = self._panel_at(x, y)
+        if panel == PANEL_HIERARCHY:
             self._hier_scroll = max(0, self._hier_scroll - int(scroll_y))
+            return
+        if panel is not None:
             return
         if not self.in_viewport(x, y):
             return
@@ -2608,14 +2719,93 @@ class SceneEditor(arcade.Window):
                 return
         self._picker = None
 
-    def _in_hierarchy(self, x, y):
-        return x <= HIER_W and STATUS_H <= y <= self.height - TOOLBAR_H
+    def _panel_at(self, x, y):
+        return self.panels.panel_at(x, y)
 
-    def _in_inspector(self, x, y):
-        return (
-            x >= self.width - INSP_W
-            and STATUS_H <= y <= self.height - TOOLBAR_H
+    def _in_panel_title(self, name, x, y):
+        left, _bottom, right, top = self._panel_rect(name)
+        return left <= x <= right and top - HEADER_H <= y <= top
+
+    def _panel_button_hit(self, name, x, y):
+        left, bottom, right, top = self._panel_button_rect(
+            self._panel_rect(name)
         )
+        return left <= x <= right and bottom <= y <= top
+
+    @staticmethod
+    def _panel_name(name):
+        return "Список объектов" if name == PANEL_HIERARCHY else "Инспектор"
+
+    def _panel_press(self, name, x, y, button, modifiers):
+        if self.panels.is_floating(name):
+            self.panels.raise_panel(name)
+
+        if button == arcade.MOUSE_BUTTON_LEFT and self._panel_button_hit(
+            name, x, y
+        ):
+            if self.panels.toggle_dock(name):
+                self.set_status(
+                    f"{self._panel_name(name)} вернулась в док", ok=True
+                )
+            else:
+                self.set_status(
+                    f"{self._panel_name(name)} откреплена — "
+                    "перетащите за заголовок",
+                    ok=True,
+                )
+            return
+
+        if button == arcade.MOUSE_BUTTON_LEFT and self._in_panel_title(
+            name, x, y
+        ):
+            rect = self._panel_rect(name)
+            self._panel_drag = {
+                "name": name,
+                "offset_x": x - rect[0],
+                "offset_top": rect[3] - y,
+                "start": (x, y),
+                "moved": False,
+            }
+            return
+
+        if name == PANEL_HIERARCHY:
+            if button == arcade.MOUSE_BUTTON_LEFT:
+                self._hierarchy_press(x, y, modifiers)
+            return
+        self._inspector_press(x, y, button)
+
+    def _panel_drag_move(self, x, y):
+        drag = self._panel_drag
+        if drag is None:
+            return
+        name = drag["name"]
+        if not drag["moved"]:
+            start_x, start_y = drag["start"]
+            if abs(x - start_x) + abs(y - start_y) < 4:
+                return
+            drag["moved"] = True
+            if self.panels.is_docked(name):
+                self.panels.detach(name)
+        if self.panels.is_docked(name):
+            return
+        rect = self._panel_rect(name)
+        height = rect[3] - rect[1]
+        left = x - drag["offset_x"]
+        bottom = y + drag["offset_top"] - height
+        self.panels.move_float(name, left, bottom)
+
+    def _panel_release(self):
+        drag = self._panel_drag
+        self._panel_drag = None
+        if drag is None or not drag["moved"]:
+            return False
+        name = drag["name"]
+        if self.panels.should_dock(name):
+            self.panels.dock(name)
+            self.set_status(
+                f"{self._panel_name(name)} вернулась в док", ok=True
+            )
+        return True
 
     def _hierarchy_press(self, x, y, modifiers):
         for row_bottom, row_top, index in self._hier_rows:
@@ -2883,6 +3073,70 @@ def _run_self_test(window):
         f"панорама: {start_cam} -> {(window.cam_x, window.cam_y)}",
     )
     window.cam_x, window.cam_y = start_cam
+
+    # Панели: заголовок можно перетащить, панель открепляется, расширяет
+    # область мира и возвращается в док у своего края.
+    check(
+        window.panels.is_docked(PANEL_HIERARCHY),
+        "список объектов должен быть в доке",
+    )
+    docked_rect = window._panel_rect(PANEL_HIERARCHY)
+    grab_x = (docked_rect[0] + docked_rect[2]) / 2
+    grab_y = docked_rect[3] - HEADER_H / 2
+    window.on_mouse_press(grab_x, grab_y, arcade.MOUSE_BUTTON_LEFT, 0)
+    window.on_mouse_drag(
+        grab_x + 180, grab_y - 100, 180, -100,
+        arcade.MOUSE_BUTTON_LEFT, 0,
+    )
+    window.on_mouse_release(
+        grab_x + 180, grab_y - 100, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window.panels.is_floating(PANEL_HIERARCHY),
+        "панель не открепилась при перетаскивании за заголовок",
+    )
+    check(
+        window.viewport_rect()[0] == 0,
+        "плавающая панель не расширила область мира",
+    )
+
+    floating_rect = window._panel_rect(PANEL_HIERARCHY)
+    grab_x = (floating_rect[0] + floating_rect[2]) / 2
+    grab_y = floating_rect[3] - HEADER_H / 2
+    window.on_mouse_press(grab_x, grab_y, arcade.MOUSE_BUTTON_LEFT, 0)
+    window.on_mouse_drag(
+        4, grab_y, -grab_x + 4, 0, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    window.on_mouse_release(4, grab_y, arcade.MOUSE_BUTTON_LEFT, 0)
+    check(
+        window.panels.is_docked(PANEL_HIERARCHY),
+        "панель не вернулась в док у своего края",
+    )
+    check(
+        window.viewport_rect()[0] == HIER_W,
+        "после возврата в док область мира не сузилась",
+    )
+
+    button = window._panel_button_rect(window._panel_rect(PANEL_HIERARCHY))
+    button_x = (button[0] + button[2]) / 2
+    button_y = (button[1] + button[3]) / 2
+    window.on_mouse_press(
+        button_x, button_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window.panels.is_floating(PANEL_HIERARCHY),
+        "кнопка в заголовке не открепила панель",
+    )
+    button = window._panel_button_rect(window._panel_rect(PANEL_HIERARCHY))
+    button_x = (button[0] + button[2]) / 2
+    button_y = (button[1] + button[3]) / 2
+    window.on_mouse_press(
+        button_x, button_y, arcade.MOUSE_BUTTON_LEFT, 0
+    )
+    check(
+        window.panels.is_docked(PANEL_HIERARCHY),
+        "кнопка в заголовке не вернула панель в док",
+    )
 
     document.selection = [index]
     window.on_key_press(arcade.key.RIGHT, 0)

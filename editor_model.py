@@ -971,3 +971,253 @@ class EditorDocument:
         self.dirty = False
         self.revision += 1
         return target
+
+
+# -- раскладка панелей ----------------------------------------------------
+
+PANEL_LEFT = "left"
+PANEL_RIGHT = "right"
+
+PANEL_HIERARCHY = "hierarchy"
+PANEL_INSPECTOR = "inspector"
+
+PANEL_SIDES = {
+    PANEL_HIERARCHY: PANEL_LEFT,
+    PANEL_INSPECTOR: PANEL_RIGHT,
+}
+PANEL_WIDTHS = {
+    PANEL_HIERARCHY: 250,
+    PANEL_INSPECTOR: 340,
+}
+PANEL_TITLES = {
+    PANEL_HIERARCHY: "Объекты",
+    PANEL_INSPECTOR: "Инспектор",
+}
+
+PANEL_TITLE_HEIGHT = 34
+FLOAT_PANEL_HEIGHT = 520.0
+FLOAT_PANEL_MARGIN = 48.0
+PANEL_MIN_VISIBLE = 64.0
+DOCK_SNAP = 28.0
+
+
+class PanelLayout:
+    """Где стоят панели редактора и как они влияют на область мира.
+
+    Модель не импортирует Arcade и оперирует экранными пикселями с началом
+    в левом нижнем углу.  Панель либо пристыкована к своему краю, либо
+    плавает отдельным прямоугольником.  Плавающая панель расширяет
+    видимую область мира: её док-край больше не занимает место.
+    """
+
+    def __init__(self, width, height, *, margin_top=0, margin_bottom=0):
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.margin_top = max(0, int(margin_top))
+        self.margin_bottom = max(0, int(margin_bottom))
+        self._panels = {}
+        self._top_z = 0
+        for name, side in PANEL_SIDES.items():
+            self._top_z += 1
+            self._panels[name] = {
+                "side": side,
+                "docked": True,
+                "rect": None,
+                "z": self._top_z,
+            }
+
+    # -- состояние --------------------------------------------------------
+
+    def names(self):
+        return tuple(PANEL_SIDES)
+
+    def is_docked(self, name) -> bool:
+        return bool(self._panels[name]["docked"])
+
+    def is_floating(self, name) -> bool:
+        return not self._panels[name]["docked"]
+
+    def side(self, name) -> str:
+        return self._panels[name]["side"]
+
+    def rect(self, name):
+        """Прямоугольник панели ``(left, bottom, right, top)``."""
+
+        state = self._panels[name]
+        if not state["docked"]:
+            return tuple(state["rect"])
+        width = PANEL_WIDTHS[name]
+        bottom = self.margin_bottom
+        top = self.height - self.margin_top
+        if state["side"] == PANEL_LEFT:
+            return (0.0, float(bottom), float(width), float(top))
+        return (
+            float(self.width - width), float(bottom),
+            float(self.width), float(top),
+        )
+
+    def float_rect(self, name):
+        state = self._panels[name]
+        if state["docked"]:
+            return None
+        return tuple(state["rect"])
+
+    def resize(self, width, height) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        for name, state in self._panels.items():
+            if not state["docked"]:
+                self._clamp_float(name)
+
+    # -- перестыковка -----------------------------------------------------
+
+    def dock(self, name, side=None) -> None:
+        state = self._panels[name]
+        if side in (PANEL_LEFT, PANEL_RIGHT):
+            state["side"] = side
+        state["docked"] = True
+        state["rect"] = None
+
+    def detach(self, name) -> None:
+        state = self._panels[name]
+        if not state["docked"]:
+            return
+        current = self.rect(name)
+        width = current[2] - current[0]
+        height = min(current[3] - current[1], FLOAT_PANEL_HEIGHT)
+        height = max(height, PANEL_TITLE_HEIGHT + 160.0)
+        if state["side"] == PANEL_LEFT:
+            left = FLOAT_PANEL_MARGIN
+        else:
+            left = self.width - width - FLOAT_PANEL_MARGIN
+        top = self.height - self.margin_top - FLOAT_PANEL_MARGIN
+        bottom = max(self.margin_bottom + FLOAT_PANEL_MARGIN, top - height)
+        state["docked"] = False
+        state["rect"] = [left, bottom, left + width, bottom + height]
+        self._clamp_float(name)
+        self.raise_panel(name)
+
+    def toggle_dock(self, name) -> bool:
+        """Переключить панель.  Возвращает ``True``, если она пристыкована."""
+
+        if self.is_docked(name):
+            self.detach(name)
+            return False
+        self.dock(name)
+        return True
+
+    def raise_panel(self, name) -> None:
+        state = self._panels[name]
+        if state["docked"]:
+            return
+        self._top_z += 1
+        state["z"] = self._top_z
+
+    def set_float_rect(self, name, left, bottom, width, height) -> None:
+        width = max(120.0, float(width))
+        height = max(PANEL_TITLE_HEIGHT + 80.0, float(height))
+        state = self._panels[name]
+        state["docked"] = False
+        state["rect"] = [
+            float(left), float(bottom),
+            float(left) + width, float(bottom) + height,
+        ]
+        self._clamp_float(name)
+
+    def move_float(self, name, left, bottom) -> None:
+        state = self._panels[name]
+        if state["docked"]:
+            return
+        current = state["rect"]
+        width = current[2] - current[0]
+        height = current[3] - current[1]
+        state["rect"] = [
+            float(left), float(bottom),
+            float(left) + width, float(bottom) + height,
+        ]
+        self._clamp_float(name)
+
+    def should_dock(self, name) -> bool:
+        """Панель подтащили к своему краю — пора вернуть её в док."""
+
+        state = self._panels[name]
+        if state["docked"]:
+            return False
+        left, _bottom, right, _top = state["rect"]
+        if state["side"] == PANEL_LEFT:
+            return left <= DOCK_SNAP
+        return right >= self.width - DOCK_SNAP
+
+    # -- области ----------------------------------------------------------
+
+    def viewport_rect(self):
+        """Область мира: док-панели отнимают место только пока пристыкованы."""
+
+        left = 0.0
+        right = float(self.width)
+        for name, state in self._panels.items():
+            if not state["docked"]:
+                continue
+            panel = self.rect(name)
+            if state["side"] == PANEL_LEFT:
+                left = max(left, panel[2])
+            else:
+                right = min(right, panel[0])
+        return (
+            left, float(self.margin_bottom),
+            right, float(self.height - self.margin_top),
+        )
+
+    def panel_at(self, x, y):
+        """Верхняя панель под точкой: плавающие важнее пристыкованных."""
+
+        floating = sorted(
+            (
+                (state["z"], name)
+                for name, state in self._panels.items()
+                if not state["docked"]
+            ),
+            reverse=True,
+        )
+        for _z, name in floating:
+            if _contains(self.rect(name), x, y):
+                return name
+        for name, state in self._panels.items():
+            if state["docked"] and _contains(self.rect(name), x, y):
+                return name
+        return None
+
+    def floating_panels(self):
+        return [
+            name
+            for name, state in sorted(
+                self._panels.items(), key=lambda item: item[1]["z"]
+            )
+            if not state["docked"]
+        ]
+
+    def docked_panels(self):
+        return [name for name in self._panels if self._panels[name]["docked"]]
+
+    # -- внутреннее -------------------------------------------------------
+
+    def _clamp_float(self, name) -> None:
+        state = self._panels[name]
+        left, bottom, right, top = state["rect"]
+        width = right - left
+        height = top - bottom
+        minimum = PANEL_MIN_VISIBLE
+        left = min(
+            max(left, minimum - width),
+            max(minimum - width, self.width - minimum),
+        )
+        maximum_bottom = self.height - self.margin_top - height
+        if maximum_bottom < self.margin_bottom:
+            maximum_bottom = self.margin_bottom
+        bottom = min(max(bottom, self.margin_bottom), maximum_bottom)
+        state["rect"] = [left, bottom, left + width, bottom + height]
+
+
+def _contains(rect, x, y) -> bool:
+    left, bottom, right, top = rect
+    return left <= x <= right and bottom <= y <= top

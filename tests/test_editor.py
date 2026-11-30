@@ -7,6 +7,11 @@ from pathlib import Path
 from editor_model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
+    PANEL_HIERARCHY,
+    PANEL_INSPECTOR,
+    PANEL_LEFT,
+    PANEL_RIGHT,
+    PanelLayout,
     EditorDocument,
     filter_assets,
     make_object,
@@ -728,3 +733,107 @@ class AssetScanTests(EditorTestCase):
 
 def index_offset(object_type):
     return float(OBJECT_TYPES.index(object_type) * 10)
+
+
+class PanelLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.layout = PanelLayout(1500, 900, margin_top=46, margin_bottom=26)
+
+    def test_default_panels_are_docked_to_their_edges(self):
+        self.assertEqual(
+            self.layout.rect(PANEL_HIERARCHY),
+            (0.0, 26.0, 250.0, 854.0),
+        )
+        self.assertEqual(
+            self.layout.rect(PANEL_INSPECTOR),
+            (1160.0, 26.0, 1500.0, 854.0),
+        )
+        self.assertEqual(
+            self.layout.viewport_rect(),
+            (250.0, 26.0, 1160.0, 854.0),
+        )
+        self.assertEqual(self.layout.side(PANEL_HIERARCHY), PANEL_LEFT)
+        self.assertEqual(self.layout.side(PANEL_INSPECTOR), PANEL_RIGHT)
+
+    def test_detach_hierarchy_expands_left_edge(self):
+        self.layout.detach(PANEL_HIERARCHY)
+
+        self.assertTrue(self.layout.is_floating(PANEL_HIERARCHY))
+        left, bottom, right, top = self.layout.viewport_rect()
+        self.assertEqual((left, right), (0.0, 1160.0))
+        floating = self.layout.float_rect(PANEL_HIERARCHY)
+        self.assertIsNotNone(floating)
+        float_left, float_bottom, float_right, float_top = floating
+        self.assertGreater(float_left, 0)
+        self.assertGreaterEqual(float_bottom, 26.0)
+        self.assertLessEqual(float_top, 854.0)
+        self.assertGreater(float_right, float_left)
+
+    def test_detach_inspector_expands_right_edge(self):
+        self.layout.detach(PANEL_INSPECTOR)
+
+        _left, _bottom, right, _top = self.layout.viewport_rect()
+        self.assertEqual(right, 1500.0)
+
+    def test_move_float_keeps_panel_visible(self):
+        self.layout.detach(PANEL_HIERARCHY)
+        self.layout.move_float(PANEL_HIERARCHY, -10000, -10000)
+
+        left, bottom, right, top = self.layout.float_rect(PANEL_HIERARCHY)
+        self.assertGreaterEqual(right, 64.0)
+        self.assertGreaterEqual(bottom, 26.0)
+        self.assertLessEqual(top, 854.0)
+        self.assertEqual(right - left, 250.0)
+
+    def test_should_dock_only_near_own_edge(self):
+        self.layout.detach(PANEL_HIERARCHY)
+        self.assertFalse(self.layout.should_dock(PANEL_HIERARCHY))
+
+        self.layout.move_float(PANEL_HIERARCHY, 4, 200)
+        self.assertTrue(self.layout.should_dock(PANEL_HIERARCHY))
+        self.layout.dock(PANEL_HIERARCHY)
+        self.assertTrue(self.layout.is_docked(PANEL_HIERARCHY))
+
+    def test_inspector_docks_near_right_edge(self):
+        self.layout.detach(PANEL_INSPECTOR)
+        self.assertFalse(self.layout.should_dock(PANEL_INSPECTOR))
+
+        rect = self.layout.float_rect(PANEL_INSPECTOR)
+        width = rect[2] - rect[0]
+        self.layout.move_float(PANEL_INSPECTOR, 1500 - width - 4, 200)
+        self.assertTrue(self.layout.should_dock(PANEL_INSPECTOR))
+
+    def test_toggle_dock_round_trip(self):
+        self.assertFalse(self.layout.toggle_dock(PANEL_HIERARCHY))
+        self.assertTrue(self.layout.is_floating(PANEL_HIERARCHY))
+        self.assertTrue(self.layout.toggle_dock(PANEL_HIERARCHY))
+        self.assertTrue(self.layout.is_docked(PANEL_HIERARCHY))
+        self.assertEqual(
+            self.layout.viewport_rect(),
+            (250.0, 26.0, 1160.0, 854.0),
+        )
+
+    def test_floating_panel_wins_hit_test_and_raises(self):
+        self.layout.detach(PANEL_INSPECTOR)
+        self.layout.set_float_rect(PANEL_INSPECTOR, 0, 100, 340, 500)
+        self.assertEqual(self.layout.panel_at(100, 200), PANEL_INSPECTOR)
+
+        self.layout.detach(PANEL_HIERARCHY)
+        self.layout.set_float_rect(PANEL_HIERARCHY, 0, 100, 250, 500)
+        self.assertEqual(self.layout.panel_at(100, 200), PANEL_HIERARCHY)
+
+        self.layout.raise_panel(PANEL_INSPECTOR)
+        self.assertEqual(self.layout.panel_at(100, 200), PANEL_INSPECTOR)
+
+    def test_docked_panel_is_hit_in_its_rect(self):
+        self.assertEqual(self.layout.panel_at(100, 400), PANEL_HIERARCHY)
+        self.assertEqual(self.layout.panel_at(1300, 400), PANEL_INSPECTOR)
+        self.assertIsNone(self.layout.panel_at(700, 400))
+
+    def test_resize_clamps_floating_panel(self):
+        self.layout.detach(PANEL_INSPECTOR)
+        self.layout.resize(900, 600)
+
+        _left, _bottom, right, top = self.layout.float_rect(PANEL_INSPECTOR)
+        self.assertLessEqual(top, 600 - 46)
+        self.assertGreaterEqual(right, 64.0)
