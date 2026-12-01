@@ -9,7 +9,10 @@
     "visual": {
       "sprite": "None",
       "layer": 0,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "scale": 1,
       "rotation": 0,
       "alpha": 1
@@ -23,7 +26,9 @@
       "type": "manager"
     },
     "scripting": {
-      "scripts": ["access\\scripts\\camera.py"]
+      "scripts": [
+        "access\\scripts\\camera.py"
+      ]
     },
     "stress_scene": {
       "count": 1000,

@@ -9,7 +9,10 @@
     "visual": {
       "sprite": "None",
       "layer": 1,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "scale": 1,
       "rotation": 0,
       "alpha": 1
@@ -25,16 +28,38 @@
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 3,
-      "position": [-120, 0],
+      "position": [
+        -96.56765853658536,
+        17.424048780487816
+      ],
       "scale": 0.2,
       "rotation": 0,
       "alpha": 1
     },
     "transform": {
-      "polygon": [[-45, -45], [45, -45], [45, 45], [-45, 45]]
+      "polygon": [
+        [
+          -45,
+          -45
+        ],
+        [
+          45,
+          -45
+        ],
+        [
+          45,
+          45
+        ],
+        [
+          -45,
+          45
+        ]
+      ]
     },
     "scripting": {
-      "scripts": ["access/scripts/net_prediction_player.py"],
+      "scripts": [
+        "access/scripts/net_prediction_player.py"
+      ],
       "network": {
         "authority": "server",
         "replication": "all",
@@ -53,16 +78,38 @@
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 3,
-      "position": [120, 0],
+      "position": [
+        120,
+        0
+      ],
       "scale": 0.2,
       "rotation": 0,
       "alpha": 1
     },
     "transform": {
-      "polygon": [[-45, -45], [45, -45], [45, 45], [-45, 45]]
+      "polygon": [
+        [
+          -45,
+          -45
+        ],
+        [
+          45,
+          -45
+        ],
+        [
+          45,
+          45
+        ],
+        [
+          -45,
+          45
+        ]
+      ]
     },
     "scripting": {
-      "scripts": ["access/scripts/net_prediction_player.py"],
+      "scripts": [
+        "access/scripts/net_prediction_player.py"
+      ],
       "network": {
         "authority": "server",
         "replication": "all",
@@ -79,7 +126,9 @@
       "type": "manager"
     },
     "scripting": {
-      "scripts": ["access/scripts/net_prediction_manager.py"],
+      "scripts": [
+        "access/scripts/net_prediction_manager.py"
+      ],
       "network": {
         "authority": "server",
         "replication": "none",
@@ -90,11 +139,18 @@
   },
   {
     "object_type": "static_object",
-    "id": {"name": "marker_center", "class": "Marker", "type": "static_object"},
+    "id": {
+      "name": "marker_center",
+      "class": "Marker",
+      "type": "static_object"
+    },
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "scale": 0.05,
       "rotation": 0,
       "alpha": 0.35
@@ -102,11 +158,18 @@
   },
   {
     "object_type": "static_object",
-    "id": {"name": "marker_nw", "class": "Marker", "type": "static_object"},
+    "id": {
+      "name": "marker_nw",
+      "class": "Marker",
+      "type": "static_object"
+    },
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [-300, 180],
+      "position": [
+        -300,
+        180
+      ],
       "scale": 0.05,
       "rotation": 0,
       "alpha": 0.25
@@ -114,11 +177,18 @@
   },
   {
     "object_type": "static_object",
-    "id": {"name": "marker_ne", "class": "Marker", "type": "static_object"},
+    "id": {
+      "name": "marker_ne",
+      "class": "Marker",
+      "type": "static_object"
+    },
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [300, 180],
+      "position": [
+        300,
+        180
+      ],
       "scale": 0.05,
       "rotation": 0,
       "alpha": 0.25
@@ -126,11 +196,18 @@
   },
   {
     "object_type": "static_object",
-    "id": {"name": "marker_sw", "class": "Marker", "type": "static_object"},
+    "id": {
+      "name": "marker_sw",
+      "class": "Marker",
+      "type": "static_object"
+    },
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [-300, -180],
+      "position": [
+        -300,
+        -180
+      ],
       "scale": 0.05,
       "rotation": 0,
       "alpha": 0.25
@@ -138,11 +215,18 @@
   },
   {
     "object_type": "static_object",
-    "id": {"name": "marker_se", "class": "Marker", "type": "static_object"},
+    "id": {
+      "name": "marker_se",
+      "class": "Marker",
+      "type": "static_object"
+    },
     "visual": {
       "sprite": "access/resources/img.png",
       "layer": 1,
-      "position": [300, -180],
+      "position": [
+        300,
+        -180
+      ],
       "scale": 0.05,
       "rotation": 0,
       "alpha": 0.25
