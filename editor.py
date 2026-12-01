@@ -47,6 +47,7 @@ from editor_model import (
     list_library_directory,
     make_object_from_form,
     parse_component_value,
+    parse_number,
     project_relative,
     rename_library_entry,
     resolve_library_path,
@@ -3396,7 +3397,7 @@ class SceneEditor(arcade.Window):
         position = self.doc.position(index)
         if position is None:
             raise ValueError("У объекта нет позиции")
-        value = float(text)
+        value = parse_number(text, "X" if axis == 0 else "Y")
         x, y = position
         if axis == 0:
             new_x, new_y = value, y
@@ -3421,7 +3422,7 @@ class SceneEditor(arcade.Window):
             self._move_sprite(target, target_x, target_y)
 
     def _set_number(self, index, path, text):
-        self.doc.set_field(index, path, float(text))
+        self.doc.set_field(index, path, parse_number(text))
 
     def _set_parent(self, index, text):
         text = text.strip()
@@ -4671,6 +4672,22 @@ def _run_self_test(window):
         check(
             document.identity(index).get("name") == "probe_name",
             "правка имени в инспекторе",
+        )
+        document.undo()
+
+    # Инспектор: числовое поле принимает запятую с другого устройства.
+    rows = window._inspector_fields(index)
+    x_row = next((row for row in rows if row["key"] == "x"), None)
+    if x_row is not None and x_row["apply"] is not None:
+        before_x, before_y = document.position(index)
+        document.selection = [index]
+        window._start_edit(index, x_row)
+        window.on_text("1,5")
+        window.on_key_press(arcade.key.ENTER, 0)
+        after_x, after_y = document.position(index)
+        check(
+            abs(after_x - 1.5) < 1e-9 and abs(after_y - before_y) < 1e-9,
+            f"правка X с запятой: {before_x} -> {after_x}",
         )
         document.undo()
 

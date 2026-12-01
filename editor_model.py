@@ -16,7 +16,9 @@ import ast
 import copy
 import json
 import math
+import re
 import shutil
+import unicodedata
 from pathlib import Path
 
 from collision import polygon_bounds, transform_polygon
@@ -763,14 +765,32 @@ def make_object(
     return data
 
 
-def _form_number(value, label: str) -> float:
+def parse_number(value, label: str | None = None) -> float:
+    """Разбирает число из поля ввода, принимая раскладку разных устройств.
+
+    Экранные клавиатуры и удалённый рабочий стол могут прислать десятичную
+    запятую, неразрывный пробел между разрядами или типографский минус.
+    Перед ``float`` текст нормализуется, чтобы такие значения не падали с
+    сырым ``could not convert string to float``.
+    """
+
+    text = unicodedata.normalize("NFKC", str(value)).strip()
+    text = text.replace("\u2212", "-").replace(",", ".")
+    # Пробелы между цифрами — это разделители разрядов, а не часть числа.
+    text = re.sub(r"(?<=\d)\s+(?=\d)", "", text)
     try:
-        number = float(str(value).strip().replace(",", "."))
+        number = float(text)
     except (TypeError, ValueError) as error:
-        raise ValueError(f"{label}: нужно число") from error
+        prefix = f"{label}: " if label else ""
+        raise ValueError(f"{prefix}нужно число") from error
     if not math.isfinite(number):
-        raise ValueError(f"{label}: нужно конечное число")
+        prefix = f"{label}: " if label else ""
+        raise ValueError(f"{prefix}нужно конечное число")
     return number
+
+
+def _form_number(value, label: str) -> float:
+    return parse_number(value, label)
 
 
 def make_object_from_form(object_type: str, values: dict) -> dict:

@@ -30,6 +30,7 @@ from editor_model import (
     make_object,
     make_object_from_form,
     parse_component_value,
+    parse_number,
     project_relative,
     rename_library_entry,
     resolve_library_path,
@@ -504,6 +505,20 @@ class EditorDocumentTests(EditorTestCase):
             parse_component_value("maybe", True)
         with self.assertRaises(ValueError):
             parse_component_value("abc", 0)
+
+    def test_parse_number_accepts_device_specific_input(self):
+        self.assertEqual(parse_number("1,5"), 1.5)
+        self.assertEqual(parse_number(" 2.25 "), 2.25)
+        self.assertEqual(parse_number("\u22123,5"), -3.5)
+        self.assertEqual(parse_number("1 000,5"), 1000.5)
+        self.assertEqual(parse_number("1  000,5"), 1000.5)
+        self.assertEqual(parse_number("1\u00a0000,5"), 1000.5)
+
+        for text in ("", "abc", "1,2,3", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                parse_number(text)
+        with self.assertRaisesRegex(ValueError, "X: нужно число"):
+            parse_number("abc", "X")
 
     def test_object_form_fields_cover_every_type(self):
         self.assertEqual(set(OBJECT_FORM_FIELDS), set(OBJECT_TYPES))
