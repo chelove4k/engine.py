@@ -39,6 +39,8 @@ from .config import (
 from .caches import IdCache, VisualCache
 from .memory_lib import FieldView, ObjectCache, ValueCache
 
+from net.directives import is_camera_object
+
 
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
 NO_SPRITE = "None"
@@ -1135,7 +1137,6 @@ class Game(arcade.Window):
         interpolate = self._position_from_history
         mark_position = self._hit_mark_position
         corrections = getattr(self, "_net_corrections", None)
-        owner_id = getattr(self, "_net_owner_render_id", 0)
         authoritative = getattr(self, "_net_authoritative_ids", None)
         net_delay = getattr(self, "_net_interp_delay_ticks", 0.0)
         net_extrapolation = getattr(self, "_net_extrapolation_ticks", 0.0)
@@ -1172,7 +1173,9 @@ class Game(arcade.Window):
                 position = interpolate(
                     history, target_tick, extrapolate
                 )
-                if corrections is not None and render_id == owner_id:
+                if corrections is not None and self._is_predicted_render_id(
+                    render_id
+                ):
                     dx, dy, _drot = corrections.sample(render_id)
                     if dx or dy:
                         position = (position[0] + dx, position[1] + dy)
@@ -1205,6 +1208,54 @@ class Game(arcade.Window):
                     render_id, sprite.center_x, sprite.center_y
                 )
 
+    def _is_camera_render_id(self, render_id) -> bool:
+        """``render_id`` принадлежит объекту-камере (а не игровому объекту)."""
+
+        cache = getattr(self, "_info_static_cache", None) or {}
+        info = cache.get(render_id)
+        if not info:
+            return False
+        return str(info.get("type", "")).strip().lower() == "camera"
+
+    def _first_camera_render_id(self) -> int:
+        """Первая локальная камера сцены или ``-1``.
+
+        Нужна как запасной вариант, когда в сцене нет скрипта, который
+        выбирает цель камеры.  Иначе рендерер оставался бы в точке ``(0, 0)``
+        и выглядел как «камера не работает».
+        """
+
+        cache = getattr(self, "_info_static_cache", None) or {}
+        sprites = getattr(self, "_sprites_by_render_id", None) or {}
+        candidates = [
+            render_id
+            for render_id, info in cache.items()
+            if str(info.get("type", "")).strip().lower() == "camera"
+            and render_id in sprites
+        ]
+        return min(candidates) if candidates else -1
+
+    def _is_predicted_render_id(self, render_id) -> bool:
+        """Предсказывает ли этот клиент объект локально.
+
+        ``owner_render_id`` сам по себе недостаточен: при ``input=owner`` без
+        ``prediction=owner`` скрипт на клиенте не исполняется, и позицию
+        должен обновлять снапшот.  Иначе собственная платформа замирает.
+        """
+
+        predicted = getattr(self, "_net_predicted_ids", None)
+        if predicted and render_id in predicted:
+            return True
+        info = (getattr(self, "_info_static_cache", None) or {}).get(
+            render_id
+        )
+        if not info or not info.get("predict"):
+            return False
+        owner_id = int(getattr(self, "_net_owner_render_id", 0) or 0)
+        # render_id 0 в протоколе означает «наблюдатель», поэтому первый
+        # объект сцены предсказывать нельзя — его ведёт сервер.
+        return owner_id > 0 and int(render_id) == owner_id
+
     def _track_camera_target(self, render_tick):
         if getattr(self, "_debug_free_cam", False):
             return
@@ -1216,6 +1267,15 @@ class Game(arcade.Window):
             self._camera_target_id = -1
             self.camera_target_cache.set(-1)
 
+        # Если сцена не назначила цель камеры скриптом, следуем за первой
+        # камерой локально.  Сетевые снапшоты к камере не применяются, так
+        # что в онлайне она не может «уехать» от чужого клиента.
+        if self._camera_target_id < 0:
+            fallback = self._first_camera_render_id()
+            if fallback >= 0:
+                self._camera_target_id = fallback
+                self.camera_target_cache.set(fallback)
+
         if self._camera_target_id >= 0:
             position = self._position_at_tick(self._camera_target_id, render_tick)
             if position is not None:
@@ -1223,8 +1283,10 @@ class Game(arcade.Window):
                 # принятой коррекции спрайт плавно уходит на новую базу, и
                 # камера без того же смещения дала бы рывок кадра.
                 corrections = getattr(self, "_net_corrections", None)
-                owner_id = getattr(self, "_net_owner_render_id", 0)
-                if corrections is not None and self._camera_target_id == owner_id:
+                if (corrections is not None
+                        and self._is_predicted_render_id(
+                            self._camera_target_id
+                        )):
                     dx, dy, _drot = corrections.sample(self._camera_target_id)
                     if dx or dy:
                         position = (position[0] + dx, position[1] + dy)
@@ -1977,6 +2039,7 @@ class Game(arcade.Window):
             "class": identity.get("class", "-"),
             "type": identity.get("type") or data.get('object_type') or "-",
             "scripts": ", ".join(Path(path).name for path in scripts) or "-",
+            "predict": bool(data.get('predict')),
         }
 
     def _add_sprite(self, data):
@@ -2007,10 +2070,15 @@ class Game(arcade.Window):
             'layer':    float(data.get('layer', 0.0)),
         }
 
+        predicted_here = render_id in getattr(self, "_net_predicted_ids", ())
+        if not predicted_here and data.get('predict'):
+            owner_id = int(getattr(self, "_net_owner_render_id", 0) or 0)
+            predicted_here = owner_id > 0 and render_id == owner_id
+
         if (
             network_state is not None
-            and render_id != getattr(self, "_net_owner_render_id", 0)
-            and render_id not in getattr(self, "_net_predicted_ids", ())
+            and not is_camera_object(data)
+            and not predicted_here
         ):
             self._net_authoritative_ids.add(render_id)
             self._net_sprite_paths[render_id] = network_state.sprite
@@ -2461,13 +2529,16 @@ class Game(arcade.Window):
     def _update_net_status_text(self, client):
         welcome = getattr(client, "welcome", None)
         players = welcome.max_players if welcome is not None else 0
+        # ``owner_render_id == 0`` одновременно означает и первый owner-слот,
+        # и наблюдателя, поэтому роль для него не показываем: иначе хост
+        # видел бы «observer», хотя его платформа управляется.
         role = (
-            f"owner={self._net_owner_render_id}"
+            f" owner={self._net_owner_render_id}"
             if self._net_owner_render_id
-            else "observer"
+            else ""
         )
         self.net_text.text = (
-            f"NET: {client.name} id={client.client_id} {role} "
+            f"NET: {client.name} id={client.client_id}{role} "
             f"rtt={client.rtt_us // 1000}ms/{players}p"
         )
 
@@ -2825,15 +2896,18 @@ class Game(arcade.Window):
     def _net_claimed_ids(self):
         """render_id, за которые клиент шлёт заявки."""
 
-        ids = []
         owner_id = int(getattr(self, "_net_owner_render_id", 0) or 0)
-        if owner_id:
-            ids.append(owner_id)
-        predicted = getattr(self, "_net_predicted_ids", ())
-        for render_id in sorted(predicted):
-            if render_id and render_id != owner_id:
-                ids.append(render_id)
-        return ids
+        candidates = set(getattr(self, "_net_predicted_ids", ()) or ())
+        if owner_id > 0:
+            candidates.add(owner_id)
+        # Заявки имеет смысл слать только для объектов, которые клиент
+        # действительно симулирует локально.  Для server-only владельца
+        # позицию ведёт снапшот, и заявка только мешала бы.
+        return [
+            render_id
+            for render_id in sorted(candidates)
+            if render_id and self._is_predicted_render_id(render_id)
+        ]
 
     def _reload_local_scene(self, change):
         stream = getattr(self, "main_in_stream", None)
@@ -2867,7 +2941,6 @@ class Game(arcade.Window):
         self._net_applied_tick = tick
 
         state = client.state
-        owner_id = self._net_owner_render_id
         # Переводим серверный тик в локальную шкалу рендера: снапшот уже
         # устарел на несколько тиков, и интерполяция должна это учитывать.
         age = max(0, int(client.next_tick()) - tick)
@@ -2875,9 +2948,22 @@ class Game(arcade.Window):
         self._net_last_sample_tick = sample_tick
 
         sprites = self._sprites_by_render_id
-        predicted = getattr(self, "_net_predicted_ids", ())
         for render_id, object_state in state.objects.items():
-            if render_id == owner_id or render_id in predicted:
+            if self._is_camera_render_id(render_id):
+                # Камера локальна для окна: даже ошибочная запись в снапшоте
+                # не должна двигать её у этого клиента.
+                authoritative = getattr(
+                    self, "_net_authoritative_ids", None
+                )
+                if authoritative is not None:
+                    authoritative.discard(render_id)
+                pending = getattr(
+                    self, "_net_pending_render_state", None
+                )
+                if pending is not None:
+                    pending.pop(render_id, None)
+                continue
+            if self._is_predicted_render_id(render_id):
                 # Предсказанные объекты ведёт локальная симуляция: снапшот
                 # подтверждает только присутствие, но не перетирает позицию.
                 continue
@@ -2961,6 +3047,8 @@ class Game(arcade.Window):
         return True
 
     def _apply_net_object_state(self, render_id, sprite, object_state, tick):
+        if self._is_camera_render_id(render_id):
+            return
         world_data = self._world_data_by_render_id.get(render_id)
         if world_data is None:
             return

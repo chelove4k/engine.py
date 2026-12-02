@@ -1,0 +1,187 @@
+[
+  {
+    "object_type": "static_object",
+    "id": {
+      "name": "panA",
+      "class": "object",
+      "type": "static_object"
+    },
+    "visual": {
+      "sprite": "access/resources/panell.png",
+      "position": [
+        -2.0,
+        -150.0
+      ],
+      "scale": 0.3,
+      "rotation": 0,
+      "alpha": 1,
+      "layer": 0.0
+    },
+    "transform": {
+      "polygon": [
+        [
+          -226.0,
+          -41.0
+        ],
+        [
+          226.0,
+          -41.0
+        ],
+        [
+          225.0,
+          41.0
+        ],
+        [
+          -226.0,
+          42.0
+        ]
+      ]
+    },
+    "scripting": {
+      "scripts": [
+        "access/scripts/platform.py"
+      ],
+      "network": {
+        "authority": "server",
+        "replication": "all",
+        "input": "owner"
+      }
+    }
+  },
+  {
+    "object_type": "static_object",
+    "id": {
+      "name": "panB",
+      "class": "object",
+      "type": "static_object"
+    },
+    "visual": {
+      "sprite": "access/resources/panell.png",
+      "position": [
+        0.3345883123260762,
+        150.0
+      ],
+      "scale": 0.3,
+      "rotation": 0,
+      "alpha": 1,
+      "layer": 0.0
+    },
+    "transform": {
+      "polygon": [
+        [
+          -226.0,
+          -41.0
+        ],
+        [
+          226.0,
+          -41.0
+        ],
+        [
+          225.0,
+          41.0
+        ],
+        [
+          -226.0,
+          42.0
+        ]
+      ]
+    },
+    "scripting": {
+      "scripts": [
+        "access/scripts/platform.py"
+      ],
+      "network": {
+        "authority": "server",
+        "replication": "all",
+        "input": "owner"
+      }
+    }
+  },
+  {
+    "object_type": "dynamic_object",
+    "id": {
+      "name": "ball",
+      "class": "object_2",
+      "type": "dynamic_object"
+    },
+    "visual": {
+      "sprite": "access/resources/ball.png",
+      "position": [
+        0.0,
+        -29.528725446063174
+      ],
+      "scale": 0.1,
+      "rotation": 0,
+      "alpha": 1,
+      "layer": 0.0
+    },
+    "transform": {
+      "polygon": [
+        [
+          -89.75501297496812,
+          -88.6844711348408
+        ],
+        [
+          91.54492270609794,
+          -90.55354263670746
+        ],
+        [
+          89.67585120423124,
+          85.13917853875861
+        ],
+        [
+          -87.8859414731015,
+          90.74639304435858
+        ]
+      ]
+    },
+    "scripting": {
+      "scripts": [
+        "access/scripts/ball.py"
+      ],
+      "network": {
+        "authority": "server",
+        "replication": "all"
+      }
+    }
+  },
+  {
+    "object_type": "camera",
+    "id": {
+      "name": "camera",
+      "class": "object_2",
+      "type": "camera"
+    },
+    "visual": {
+      "sprite": "None",
+      "position": [
+        0.0,
+        -0.7652234408250251
+      ],
+      "scale": 1,
+      "rotation": 0,
+      "alpha": 1,
+      "layer": 0.0
+    },
+    "transform": {
+      "polygon": [
+        [
+          -16.0,
+          -16.0
+        ],
+        [
+          16.0,
+          -16.0
+        ],
+        [
+          17.034765069006824,
+          17.034562044809114
+        ],
+        [
+          -16.0,
+          16.0
+        ]
+      ]
+    }
+  }
+]

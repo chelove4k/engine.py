@@ -2551,7 +2551,18 @@ class InfoOverlayStaticTests(unittest.TestCase):
             "class": "Player",
             "type": "dynamic",
             "scripts": "move.py, shoot.py",
+            "predict": False,
         })
+
+    def test_static_info_keeps_prediction_flag(self):
+        game = self.make_game()
+        game._store_static_info(4, {
+            "object_id": "object-1",
+            "identity": {"name": "hero", "class": "Player"},
+            "predict": True,
+        })
+
+        self.assertTrue(game._info_static_for(4)["predict"])
 
     def test_missing_static_info_returns_none(self):
         game = self.make_game()
@@ -5950,6 +5961,9 @@ class NetRenderTests(unittest.TestCase):
         game._net_pending_clicks = []
         game._net_owner_render_id = 7
         game._net_predicted_ids = set()
+        # Владелец 7 по умолчанию считается предсказываемым: так его ведёт
+        # локальная симуляция, а не снапшот.
+        game._info_static_cache = {7: {"predict": True}}
         game._world_data_by_render_id = {}
         game._net_authoritative_ids = set()
         game._net_pending_render_state = {}
@@ -6045,6 +6059,41 @@ class NetRenderTests(unittest.TestCase):
         # Спрайта 9 ещё нет — состояние ждёт команды add.
         self.assertIn(9, game._net_pending_render_state)
         self.assertEqual(game._net_applied_tick, 100)
+
+    def test_snapshot_drives_owner_without_prediction(self):
+        from net.state import ObjectState, SnapshotState
+
+        game = self._game()
+        # input=owner без prediction: клиентский скрипт не исполняется,
+        # поэтому позицию обязан обновлять снапшот, иначе платформа замирает.
+        game._info_static_cache = {7: {"predict": False}}
+        state = SnapshotState()
+        state.put(7, ObjectState("owner.png", 0, 100.0, 100.0))
+        client = self._NetClient(
+            snapshot=types.SimpleNamespace(tick=100), state=state
+        )
+        game.net_client = client
+        owner_sprite = self._Sprite()
+        game._sprites_by_render_id = {7: owner_sprite}
+        game._world_data_by_render_id = {7: self._world(0.0, 0.0)}
+
+        game._apply_net_snapshots()
+
+        self.assertIn(7, game._net_authoritative_ids)
+        self.assertEqual(owner_sprite.position, (100.0, 100.0))
+        self.assertEqual(
+            game._world_data_by_render_id[7]["position"], (100.0, 100.0)
+        )
+
+    def test_first_owner_slot_is_not_treated_as_predicted(self):
+        game = self._game()
+        game._net_owner_render_id = 0
+        game._info_static_cache = {0: {"predict": True}}
+
+        # 0 в протоколе означает «наблюдатель», поэтому первый объект
+        # сцены не предсказывается и заявок за него быть не должно.
+        self.assertFalse(game._is_predicted_render_id(0))
+        self.assertEqual(game._net_claimed_ids(), [])
 
     def test_stationary_snapshot_extends_remote_history(self):
         from net.state import ObjectState

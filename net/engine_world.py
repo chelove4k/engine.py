@@ -95,6 +95,9 @@ class EngineWorld:
             "command": "net_join",
             "client_id": client_id,
             "render_id": render_id or 0,
+            # ``render_id == 0`` — валидный первый owner-слот, а не только
+            # «наблюдатель».  Флаг отделяет его от игрока без слота.
+            "has_owner": render_id is not None,
         })
         self._send({
             "command": "player_event",

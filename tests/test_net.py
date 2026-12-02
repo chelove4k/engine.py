@@ -23,7 +23,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from net import protocol
 from net.client import NetClient
 from net.clock import ClientClockSync, ServerClock
-from net.directives import parse_network_directives, role_from_object
+from net.directives import (
+    is_camera_object,
+    network_slot_ids,
+    parse_network_directives,
+    role_from_object,
+)
 from net.engine_world import EngineWorld
 from net.input_queue import InputQueue
 from net.input_source import FrameInputSource, snapshot_from_frame
@@ -858,6 +863,61 @@ class DirectivesTests(unittest.TestCase):
         self.assertFalse(role_from_object({}).networked)
 
 
+class CameraNetworkTests(unittest.TestCase):
+    def test_camera_detected_from_identity_and_flat_type(self):
+        self.assertTrue(is_camera_object({"id": {"type": "camera"}}))
+        self.assertTrue(is_camera_object({"object_type": "camera"}))
+        self.assertTrue(is_camera_object({"type": "Camera"}))
+        self.assertFalse(is_camera_object({"id": {"type": "static_object"}}))
+        self.assertFalse(is_camera_object({}))
+        self.assertFalse(is_camera_object(None))
+
+    def test_camera_never_gets_owner_or_replication_slot(self):
+        objects = [
+            {
+                "render_id": 5,
+                "type": "camera",
+                "has_visual": True,
+                "network": {
+                    "authority": "server",
+                    "replication": "all",
+                    "prediction": "owner",
+                    "input": "owner",
+                },
+            },
+            {
+                "render_id": 7,
+                "type": "static_object",
+                "has_visual": True,
+                "network": {
+                    "authority": "server",
+                    "replication": "all",
+                    "input": "owner",
+                },
+            },
+            {
+                "render_id": 9,
+                "type": "static_object",
+                "has_visual": True,
+                "network": {"authority": "server", "replication": "all"},
+            },
+        ]
+        owners, replicated = network_slot_ids(objects)
+        self.assertEqual(owners, [7])
+        self.assertEqual(replicated, [7, 9])
+
+    def test_objects_without_visual_are_skipped(self):
+        objects = [
+            {"render_id": 3, "type": "static_object",
+             "has_visual": False, "network": {"authority": "server"}},
+            {"render_id": 4, "type": "static_object",
+             "has_visual": True, "network": {"authority": "server"}},
+        ]
+        owners, replicated = network_slot_ids(objects)
+        self.assertEqual(owners, [])
+        self.assertEqual(replicated, [])
+
+
 class InputSourceTests(unittest.TestCase):
     def test_advance_delivers_frames_in_seq_order(self):
         source = FrameInputSource(client_id=3)
@@ -936,6 +996,21 @@ class ServerSimulationTests(unittest.TestCase):
         self.assertIs(simulation.source_for_render(101), source)
         self.assertEqual(simulation.owner_of(101), 3)
         self.assertIsNone(simulation.source_for_render(999))
+
+    def test_join_binds_first_owner_slot_zero(self):
+        simulation = self.make_simulation()
+        source = simulation.join(1, 0)
+        # Слот 0 — такой же owner-объект, как и остальные: без этой
+        # привязки первая платформа сцены не получает ввод.
+        self.assertIs(simulation.source_for_render(0), source)
+        self.assertEqual(simulation.owner_of(0), 1)
+
+    def test_join_without_slot_does_not_bind_zero(self):
+        simulation = self.make_simulation()
+        source = simulation.join(1, None)
+        self.assertIs(simulation.source(1), source)
+        self.assertIsNone(simulation.source_for_render(0))
+        self.assertIsNone(simulation.owner_of(0))
 
     def test_push_and_tick_advance_input(self):
         simulation = self.make_simulation()
@@ -1095,6 +1170,36 @@ class EngineWorldTests(unittest.TestCase):
         self.assertEqual(
             self.worker.get_nowait()["command"], "player_event"
         )
+
+    def test_join_message_marks_first_owner_slot_zero(self):
+        self.make_world()
+        world = EngineWorld(
+            worker_queue=self.worker,
+            visual_cache=self.visual,
+            owner_slots=[0],
+            replicated_ids=[0],
+            executed_tick=self.executed,
+        )
+
+        self.assertEqual(world.on_join(1), 0)
+        join_message = self.worker.get_nowait()
+        self.assertEqual(join_message["render_id"], 0)
+        self.assertTrue(join_message["has_owner"])
+
+    def test_join_message_marks_missing_slot_as_observer(self):
+        self.make_world()
+        world = EngineWorld(
+            worker_queue=self.worker,
+            visual_cache=self.visual,
+            owner_slots=[],
+            replicated_ids=[],
+            executed_tick=self.executed,
+        )
+
+        self.assertIsNone(world.on_join(1))
+        join_message = self.worker.get_nowait()
+        self.assertEqual(join_message["render_id"], 0)
+        self.assertFalse(join_message["has_owner"])
 
     def test_join_leave_events_carry_name_and_player_count(self):
         world = self.make_world()

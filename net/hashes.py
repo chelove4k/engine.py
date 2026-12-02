@@ -27,7 +27,7 @@ def scene_file_path(scene_file: str | None = None) -> Path:
         return PROJECT_DIR / "access" / "scenes" / scene_file
     import os
 
-    name = os.environ.get("PYENGINE_SCENE") or "scene1.json"
+    name = os.environ.get("PYENGINE_SCENE") or "pin-pong.json"
     return PROJECT_DIR / "access" / "scenes" / name
 
 

@@ -17,25 +17,32 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import math
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import arcade
 
 from ..config import PROJECT_DIR, resolve_project_path
-from ..debug_tools import build_debug_command
+from ..debug_tools import build_debug_command, build_network_command
 from .model import (
     LIBRARY_KIND_LABELS,
+    MAX_TEXT_FILE_BYTES,
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     PANEL_HIERARCHY,
     PANEL_INSPECTOR,
+    TEXT_EXTENSIONS,
     EditorDocument,
+    EditorTextBuffer,
     PanelLayout,
+    build_recovery,
+    clear_recovery,
     component_defaults,
     copy_library_entries,
     create_library_entry,
@@ -49,9 +56,14 @@ from .model import (
     parse_component_value,
     parse_number,
     project_relative,
+    read_recovery,
+    recovery_document,
+    recovery_file_states,
+    recovery_scene_matches,
     rename_library_entry,
     resolve_library_path,
     scan_access_assets,
+    write_recovery,
 )
 from ..scene import ENGINE_FIELDS, OBJECT_TYPE_RULES, custom_component_names
 
@@ -60,6 +72,9 @@ WINDOW_WIDTH = 1500
 WINDOW_HEIGHT = 900
 
 TOOLBAR_H = 46
+TOOLBAR_ROW_H = 28
+TOOLBAR_ROW_GAP = 4
+TOOLBAR_PADDING = 7
 STATUS_H = 26
 ROW_H = 23
 HEADER_H = 34
@@ -83,6 +98,7 @@ COL_DIM = (96, 107, 119)
 COL_ACCENT = (4, 152, 187)
 COL_ACCENT_SOFT = (53, 93, 166)
 COL_SELECT = (138, 231, 238)
+COL_CARET = (188, 246, 250)
 COL_CONTOUR = (255, 176, 74)
 COL_CONTOUR_HOVER = (255, 220, 150)
 COL_ERROR = (238, 108, 108)
@@ -108,6 +124,8 @@ SHORTCUTS = [
     ("Ctrl + Z / Ctrl + Shift + Z", "отмена / повтор"),
     ("Ctrl + S / Ctrl + Shift + S", "сохранить / сохранить как"),
     ("F5", "сохранить и запустить тест сцены"),
+    ("F6", "сохранить и запустить онлайн (хост / подключение)"),
+    ("F11", "полноэкранный режим"),
     ("Ctrl + O", "открыть сцену или префаб"),
     ("Ctrl + N", "новая сцена"),
     ("Ctrl + Shift + N", "конструктор нового объекта"),
@@ -118,12 +136,19 @@ SHORTCUTS = [
     ("Строка параметра компонента", "форма параметров; СКМ — умолчание"),
     ("Строка «Объекты»", "перетащить на другую — сделать дочерней"),
     ("Библиотека внизу", "файлы проекта: двойной клик — открыть"),
+    ("Клик по текстовому файлу", "открыть его текст в инспекторе"),
+    ("Ctrl + S в тексте", "сохранить файл, Esc — закрыть вкладку"),
+    ("Ctrl + − / Ctrl + +", "уменьшить / увеличить шрифт текста"),
+    ("Ctrl + 0 в тексте", "вернуть шрифт по умолчанию"),
+    ("Ctrl + Space в тексте", "автодополнение (заготовка)"),
     ("ПКМ в библиотеке", "создать скрипт, компонент, сцену, префаб или папку"),
     ("Перетаскивание файлов", "бросьте файлы в библиотеку, чтобы скопировать"),
     ("Верхний край библиотеки", "перетащить, чтобы изменить высоту"),
     ("Край панели", "перетащить, чтобы изменить ширину"),
-    ("Заголовок панели", "перетащить, чтобы открепить или вернуть в док"),
-    ("Кнопка в заголовке", "открепить / вернуть панель"),
+    ("Заголовок панели", "перетащить — открепить панель в отдельное окно"),
+    ("Кнопка в заголовке", "открепить в отдельное окно / вернуть в док"),
+    ("Крестик окна панели", "вернуть панель в док"),
+    ("Выход без сохранения", "правки восстановятся при следующем запуске"),
     ("F1 / ?", "эта справка"),
 ]
 
@@ -168,6 +193,19 @@ LIBRARY_RESIZE_TOLERANCE = 4
 LIBRARY_DOUBLE_CLICK = 0.45
 LIBRARY_DRAG_KINDS = frozenset({"prefab", "scene"})
 LIBRARY_DRAG_THRESHOLD = 4
+
+# Текстовый редактор в инспекторе.  Consolas — моноширинный шрифт, поэтому
+# ширина символа измеряется через arcade.Text: константа «на глаз» давала
+# заметный сдвиг каретки на длинных строках.  Жирный вариант и размер 11
+# выбраны, чтобы код выглядел плотнее и не вытягивался в высоту.
+EDITOR_FONT = "Consolas"
+EDITOR_FONT_BOLD = True
+EDITOR_FONT_SIZE = 11
+EDITOR_FONT_SIZE_MIN = 9
+EDITOR_FONT_SIZE_MAX = 24
+EDITOR_LINE_HEIGHT_RATIO = 1.42
+EDITOR_GUTTER_W = 42
+EDITOR_HEADER_H = 46
 
 LIBRARY_CREATE_DIRS = {
     "script": ("access", "scripts"),
@@ -219,8 +257,251 @@ def _fmt(value) -> str:
     return f"{number:.3f}".rstrip("0").rstrip(".")
 
 
+class PanelWindow(arcade.Window):
+    """Отдельное окно ОС с откреплённой панелью редактора.
+
+    Панель рисуется теми же методами, что и в главном окне: виртуальный
+    прямоугольник из ``PanelLayout`` просто сдвигается камерой так, чтобы
+    его левый нижний угол попал в начало клиентской области окна.  Поэтому
+    попадания мыши, прокрутка и текстовый редактор работают без второй
+    реализации интерфейса.
+    """
+
+    def __init__(self, editor, name, width, height, x, y):
+        title = f"{editor.doc.title} — {editor._panel_name(name)}"
+        super().__init__(
+            max(180, int(width)),
+            max(160, int(height)),
+            title,
+            resizable=True,
+            antialiasing=False,
+        )
+        self.editor = editor
+        self.panel_name = name
+        self._closing = False
+        self._mouse = (0.0, 0.0)
+        self._texts = {}
+        self._window_drag = None
+        try:
+            self.set_minimum_size(180, 160)
+        except AttributeError:
+            pass
+        try:
+            self.set_location(int(x), int(y))
+        except Exception:
+            pass
+
+    # -- координаты -------------------------------------------------------
+
+    @staticmethod
+    def _screen_cursor():
+        """Курсор в экранных координатах (начало — левый верхний угол).
+
+        Штатный ``get_location``/события мыши дают координаты внутри окна,
+        а они меняются, пока само окно едет под курсором, — от этого окно
+        дёргается.  Экранная позиция курсора от положения окна не зависит.
+        """
+
+        try:
+            from pyglet.window import win32 as win32_window
+        except Exception:
+            return None
+        try:
+            point = win32_window.POINT(0, 0)
+            if not win32_window._user32.GetCursorPos(ctypes.byref(point)):
+                return None
+            return int(point.x), int(point.y)
+        except Exception:
+            return None
+
+    def _virtual(self, x, y):
+        left, bottom, _right, _top = self.editor.panels.rect(
+            self.panel_name
+        )
+        return left + x, bottom + y
+
+    def _sync_rect(self):
+        """Подгоняет виртуальный прямоугольник под размер окна."""
+
+        editor = self.editor
+        left, bottom, right, top = editor.panels.rect(self.panel_name)
+        width = right - left
+        height = top - bottom
+        if (
+            abs(width - self.width) > 0.5
+            or abs(height - self.height) > 0.5
+        ):
+            editor.panels.set_float_rect(
+                self.panel_name, left, bottom, self.width, self.height
+            )
+
+    # -- отрисовка --------------------------------------------------------
+
+    def on_draw(self):
+        editor = self.editor
+        # Arcade хранит активное окно глобально; без этого draw-функции
+        # берут ресурсы контекста главного окна и падают в отдельном окне.
+        arcade.set_window(self)
+        self.clear(color=COL_BG)
+        self._sync_rect()
+        left, bottom, _right, _top = editor.panels.rect(self.panel_name)
+        camera = arcade.Camera2D(
+            viewport=arcade.LBWH(0, 0, self.width, self.height),
+            position=(left + self.width / 2, bottom + self.height / 2),
+            window=self,
+        )
+        camera.use()
+
+        # Тексты кэшируются отдельно: шрифтовые атласы привязаны к контексту
+        # окна, и объекты из главного окна нельзя рисовать здесь.
+        previous_texts = editor._texts
+        previous_mouse = editor._mouse
+        editor._texts = self._texts
+        editor._mouse = (left + self._mouse[0], bottom + self._mouse[1])
+        try:
+            editor._draw_floating_frame(
+                editor.panels.rect(self.panel_name)
+            )
+            editor._draw_panel(
+                self.panel_name, editor.panels.rect(self.panel_name)
+            )
+        finally:
+            editor._texts = previous_texts
+            editor._mouse = previous_mouse
+
+        title = f"{editor.doc.title} — {editor._panel_name(self.panel_name)}"
+        try:
+            self.set_caption(title)
+        except Exception:
+            pass
+
+    # -- мышь -------------------------------------------------------------
+
+    def on_mouse_motion(self, x, y, dx, dy):
+        self._mouse = (x, y)
+
+    def on_mouse_enter(self, x, y):
+        self._mouse = (x, y)
+
+    def on_mouse_leave(self, x, y):
+        self._mouse = (-1e9, -1e9)
+
+    def on_mouse_press(self, x, y, button, modifiers):
+        self._mouse = (x, y)
+        editor = self.editor
+        vx, vy = self._virtual(x, y)
+        previous_mouse = editor._mouse
+        editor._mouse = (vx, vy)
+        try:
+            if (
+                button == arcade.MOUSE_BUTTON_LEFT
+                and editor._panel_button_hit(self.panel_name, vx, vy)
+            ):
+                editor._toggle_panel_dock(self.panel_name)
+                return
+            if (
+                button == arcade.MOUSE_BUTTON_LEFT
+                and editor._in_panel_title(self.panel_name, vx, vy)
+            ):
+                try:
+                    location = self.get_location()
+                except Exception:
+                    location = (0, 0)
+                self._window_drag = {
+                    "cursor": self._screen_cursor(),
+                    "start": (x, y),
+                    "location": location,
+                }
+                return
+            if self.panel_name == PANEL_HIERARCHY:
+                if button == arcade.MOUSE_BUTTON_LEFT:
+                    editor._hierarchy_press(vx, vy, modifiers)
+            else:
+                editor._inspector_press(vx, vy, button, modifiers)
+        finally:
+            editor._mouse = previous_mouse
+
+    def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
+        self._mouse = (x, y)
+        if self._window_drag is not None:
+            drag = self._window_drag
+            win_x, win_y = drag["location"]
+            cursor = self._screen_cursor()
+            start_cursor = drag.get("cursor")
+            try:
+                if cursor is not None and start_cursor is not None:
+                    # Обе точки в экранных координатах, поэтому смещение
+                    # не зависит от того, куда уже уехало окно.
+                    self.set_location(
+                        int(win_x + cursor[0] - start_cursor[0]),
+                        int(win_y + cursor[1] - start_cursor[1]),
+                    )
+                else:
+                    # Резерв для платформ без GetCursorPos: локальные
+                    # координаты мыши.  Экранная ось Y смотрит вниз.
+                    start_x, start_y = drag["start"]
+                    self.set_location(
+                        int(win_x + x - start_x),
+                        int(win_y - (y - start_y)),
+                    )
+            except Exception:
+                self._window_drag = None
+            return
+        editor = self.editor
+        vx, vy = self._virtual(x, y)
+        previous_mouse = editor._mouse
+        editor._mouse = (vx, vy)
+        try:
+            editor.on_mouse_drag(vx, vy, dx, dy, buttons, modifiers)
+        finally:
+            editor._mouse = previous_mouse
+
+    def on_mouse_release(self, x, y, button, modifiers):
+        self._window_drag = None
+        editor = self.editor
+        vx, vy = self._virtual(x, y)
+        previous_mouse = editor._mouse
+        editor._mouse = (vx, vy)
+        try:
+            editor.on_mouse_release(vx, vy, button, modifiers)
+        finally:
+            editor._mouse = previous_mouse
+
+    def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        editor = self.editor
+        if self.panel_name == PANEL_HIERARCHY:
+            editor._hier_scroll = max(
+                0, editor._hier_scroll - int(scroll_y)
+            )
+            return
+        if editor._file_editor is not None:
+            editor._file_editor_scroll(scroll_y)
+
+    # -- клавиатура -------------------------------------------------------
+
+    def on_text(self, text):
+        self.editor.on_text(text)
+
+    def on_key_press(self, key, modifiers):
+        self.editor.on_key_press(key, modifiers)
+
+    def on_key_release(self, key, modifiers):
+        self.editor.on_key_release(key, modifiers)
+
+    # -- закрытие ---------------------------------------------------------
+
+    def on_close(self):
+        if not self._closing:
+            self._closing = True
+            try:
+                self.editor._panel_window_closed(self.panel_name, self)
+            except Exception:
+                pass
+        super().on_close()
+
+
 class SceneEditor(arcade.Window):
-    def __init__(self, scene_path=None):
+    def __init__(self, scene_path=None, *, recover=True):
         super().__init__(
             WINDOW_WIDTH,
             WINDOW_HEIGHT,
@@ -235,6 +516,18 @@ class SceneEditor(arcade.Window):
         except AttributeError:
             pass
         self.set_location(60, 40)
+        self._fullscreen = False
+        self._windowed_size = (WINDOW_WIDTH, WINDOW_HEIGHT)
+        try:
+            self._windowed_location = tuple(self.get_location())
+        except Exception:
+            self._windowed_location = (60, 40)
+        self._toolbar_h = TOOLBAR_H
+        self._help_scroll = 0
+        self._online = None
+        self._online_buttons = []
+        self._online_replace = False
+        self._process_label = "Тест"
 
         self.doc = (
             EditorDocument.load(scene_path)
@@ -281,6 +574,7 @@ class SceneEditor(arcade.Window):
         self._pan = None
         self._box = None
         self._panel_drag = None
+        self._panel_windows: dict[str, PanelWindow] = {}
         self._resize = None
         self._edit = None
         self._prompt = None
@@ -297,6 +591,7 @@ class SceneEditor(arcade.Window):
         self._screenshot_path = None
         self._exit_after_draw = False
         self._self_test = False
+        self._self_test_running = False
         self._self_test_result = None
         self._test_process = None
 
@@ -311,18 +606,47 @@ class SceneEditor(arcade.Window):
         self._library_drag = None
         self._library_last_click = (0.0, None)
 
+        # Текстовая вкладка инспектора.  Буферы кэшируются по пути: если
+        # переключиться на объект и вернуться к файлу, несохранённый текст
+        # останется на месте.
+        self._file_editor = None
+        self._file_editors: dict[Path, dict] = {}
+        self._file_editor_layout = None
+        self._file_editor_clipboard = ""
+        self._file_editor_selecting = False
+        self._file_editor_buttons = []
+        self._file_editor_font_size = EDITOR_FONT_SIZE
+        self._editor_metrics: dict[int, float] = {}
+
+        self._recover_enabled = bool(recover)
+        self._recovery_last = 0.0
+        self._recovery_loaded = False
+        self._recovered_camera = False
+
         self._status_text = ""
         self._status_color = COL_MUTED
         self._status_until = 0.0
         self._library_refresh()
 
+        if self._recover_enabled:
+            self._restore_recovery()
+
         self._rebuild_view_objects()
         self._revision = self.doc.revision
         self._structure_revision = self.doc.structural_revision
-        self.fit_view()
-        self.set_status(
-            f"Открыт {self.doc.title}. F1 — справка.", seconds=6.0
-        )
+        if not self._recovered_camera:
+            self.fit_view()
+        if self._recovery_loaded:
+            self.set_status(
+                "Восстановлена несохранённая сессия. "
+                "Ctrl+S сохранит её в файл.",
+                ok=True,
+                seconds=10.0,
+            )
+        else:
+            self.set_status(
+                f"Открыт {self.doc.title}. F1 — справка.", seconds=6.0
+            )
 
     # -- служебное --------------------------------------------------------
 
@@ -363,10 +687,67 @@ class SceneEditor(arcade.Window):
             position=(width / 2, height / 2),
         )
 
-    def on_resize(self, width, height):
-        super().on_resize(width, height)
-        self._texts.clear()
-        self._make_cameras()
+    def _toolbar_layout(self):
+        """Раскладывает кнопки по строкам, чтобы они не вылезали за окно."""
+
+        hier_width = (
+            self.panels.width_of(PANEL_HIERARCHY)
+            if hasattr(self, "panels") else 250.0
+        )
+        available = max(140.0, self.width - hier_width - 20.0)
+        rows = []
+        current = []
+        used = 0.0
+        for label, action, enabled in self._toolbar_items():
+            button_width = max(58, int(len(label) * 7.4) + 20)
+            spec = (label, action, enabled, button_width)
+            gap = 6.0 if current else 0.0
+            if current and used + gap + button_width > available:
+                rows.append(current)
+                current = [spec]
+                used = button_width
+            else:
+                current.append(spec)
+                used += gap + button_width
+        if current:
+            rows.append(current)
+        if len(rows) <= 1:
+            height = TOOLBAR_H
+        else:
+            height = (
+                TOOLBAR_PADDING * 2
+                + len(rows) * TOOLBAR_ROW_H
+                + (len(rows) - 1) * TOOLBAR_ROW_GAP
+            )
+        return height, rows
+
+    def _sync_toolbar_height(self):
+        if not hasattr(self, "doc") or not hasattr(self, "panels"):
+            return
+        height, _rows = self._toolbar_layout()
+        if height != self._toolbar_h:
+            self._toolbar_h = height
+            self.panels.margin_top = height
+
+    def action_fullscreen(self):
+        """Переключает полноэкранный режим и возвращает прежний размер окна."""
+
+        try:
+            if self._fullscreen:
+                self.set_fullscreen(False)
+                self.set_size(*self._windowed_size)
+                self.set_location(*self._windowed_location)
+                self._fullscreen = False
+            else:
+                self._windowed_size = tuple(self.get_size())
+                try:
+                    self._windowed_location = tuple(self.get_location())
+                except Exception:
+                    pass
+                self.set_fullscreen(True)
+                self._fullscreen = True
+        except Exception as error:
+            self.set_status(f"Полный экран: {error}", error=True, seconds=8.0)
 
     def set_status(self, text, *, error=False, ok=False, seconds=4.0):
         self._status_text = text
@@ -383,8 +764,12 @@ class SceneEditor(arcade.Window):
         anchor_x="left",
         anchor_y="top",
         bold=False,
+        font_name=FONT,
     ):
-        key = (value, round(x, 1), round(y, 1), color, size, anchor_x, anchor_y, bold)
+        key = (
+            value, round(x, 1), round(y, 1), color, size, anchor_x,
+            anchor_y, bold, font_name,
+        )
         cached = self._texts.get(key)
         if cached is None:
             if len(self._texts) > 800:
@@ -395,7 +780,7 @@ class SceneEditor(arcade.Window):
                 y,
                 color=color,
                 font_size=size,
-                font_name=FONT,
+                font_name=font_name,
                 anchor_x=anchor_x,
                 anchor_y=anchor_y,
                 bold=bold,
@@ -478,6 +863,9 @@ class SceneEditor(arcade.Window):
         self._dirty_indices.clear()
         self._hier_scroll = 0
         self._edit = None
+        self._file_editor = None
+        self._file_editor_layout = None
+        self._file_editor_selecting = False
         self._component_form = None
         self._drag = None
         self._box = None
@@ -505,6 +893,180 @@ class SceneEditor(arcade.Window):
             for index in sorted(self._dirty_indices):
                 self._refresh_index(index)
             self._dirty_indices.clear()
+
+    # -- восстановление сессии --------------------------------------------
+
+    def _restore_recovery(self) -> bool:
+        """Поднимает снимок, если он относится к открываемой сцене."""
+
+        try:
+            payload = read_recovery()
+        except Exception:
+            return False
+        if payload is None or not recovery_scene_matches(
+            payload, self.doc.path
+        ):
+            return False
+        scene_dirty = bool((payload.get("scene") or {}).get("dirty", True))
+        if scene_dirty:
+            try:
+                self.doc = recovery_document(payload)
+            except Exception:
+                return False
+
+        self._file_editors = recovery_file_states(payload)
+        self._file_editor = None
+        active = payload.get("active_file")
+        if active:
+            try:
+                active_path = resolve_project_path(active)
+            except (OSError, ValueError):
+                active_path = None
+            if active_path is not None:
+                self._file_editor = self._file_editors.get(active_path)
+        self._file_editor_layout = None
+        self._file_editor_selecting = False
+        self._file_editor_buttons = []
+
+        camera = payload.get("camera")
+        if isinstance(camera, dict):
+            try:
+                self.cam_x = float(camera["x"])
+                self.cam_y = float(camera["y"])
+                self.cam_zoom = _clamp(
+                    float(camera["zoom"]), MIN_ZOOM, MAX_ZOOM
+                )
+                self._recovered_camera = True
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        self._recovery_loaded = True
+        self._recovery_last = time.monotonic()
+        return True
+
+    def _dirty_file_states(self) -> list[dict]:
+        return [
+            state
+            for state in self._file_editors.values()
+            if state["buffer"].text != state.get("saved")
+        ]
+
+    def _save_recovery(self) -> None:
+        """Пишет снимок несохранённых правок в пользовательский кэш."""
+
+        if not self._recover_enabled:
+            return
+        try:
+            files = self._dirty_file_states()
+            if not self.doc.dirty and not files:
+                existing = read_recovery()
+                if existing is not None and recovery_scene_matches(
+                    existing, self.doc.path
+                ):
+                    clear_recovery()
+                self._recovery_last = time.monotonic()
+                return
+            active_file = None
+            if self._file_editor is not None and self._file_editor_dirty():
+                active_file = self._file_editor["path"]
+            payload = build_recovery(
+                self.doc,
+                files=files,
+                active_file=active_file,
+                camera={
+                    "x": self.cam_x,
+                    "y": self.cam_y,
+                    "zoom": self.cam_zoom,
+                },
+            )
+            write_recovery(payload)
+            self._recovery_last = time.monotonic()
+        except Exception as error:
+            # Восстановление не должно мешать закрытию или работе редактора.
+            print(f"editor: не удалось сохранить сессию: {error}")
+
+    def _maybe_save_recovery(self) -> None:
+        if not self._recover_enabled:
+            return
+        if not self.doc.dirty and not self._dirty_file_states():
+            return
+        if time.monotonic() - self._recovery_last < 4.0:
+            return
+        self._save_recovery()
+
+    # -- отдельные окна панелей -------------------------------------------
+
+    def _open_panel_window(self, name) -> bool:
+        """Создаёт окно ОС для откреплённой панели."""
+
+        if (
+            self._self_test
+            or self._self_test_running
+            or name in self._panel_windows
+        ):
+            return name in self._panel_windows
+        if self.panels.is_docked(name):
+            return False
+        rect = self.panels.rect(name)
+        width = max(180, int(rect[2] - rect[0]))
+        height = max(160, int(rect[3] - rect[1]))
+        try:
+            main_x, main_y = self.get_location()
+        except Exception:
+            main_x, main_y = 60, 40
+        offset = 90 if name == PANEL_HIERARCHY else 40
+        try:
+            window = PanelWindow(
+                self, name, width, height, main_x + offset, main_y + 70
+            )
+        except Exception as error:
+            print(f"editor: не удалось открыть окно панели: {error}")
+            return False
+        self._panel_windows[name] = window
+        return True
+
+    def _close_panel_window(self, name) -> None:
+        window = self._panel_windows.pop(name, None)
+        if window is None:
+            return
+        window._closing = True
+        try:
+            window.close()
+        except Exception:
+            pass
+
+    def _toggle_panel_dock(self, name) -> None:
+        if self.panels.is_docked(name):
+            self.panels.detach(name)
+            if self._open_panel_window(name):
+                self.set_status(
+                    f"Панель «{self._panel_name(name)}» откреплена "
+                    "в отдельное окно",
+                    ok=True,
+                )
+            else:
+                self.set_status(
+                    f"Панель «{self._panel_name(name)}» откреплена",
+                    ok=True,
+                )
+            return
+        self.panels.dock(name)
+        self._close_panel_window(name)
+        self.set_status(
+            f"Панель «{self._panel_name(name)}» вернулась в док",
+            ok=True,
+        )
+
+    def _panel_window_closed(self, name, window) -> None:
+        if self._panel_windows.get(name) is not window:
+            return
+        self._panel_windows.pop(name, None)
+        if self.panels.is_floating(name):
+            self.panels.dock(name)
+            self.set_status(
+                f"Панель «{self._panel_name(name)}» вернулась в док",
+                ok=True,
+            )
 
     def _build_index(self, index):
         """Возвращает ``("sprite", sprite)`` или ``("placeholder", tuple)``."""
@@ -623,7 +1185,9 @@ class SceneEditor(arcade.Window):
     # -- отрисовка --------------------------------------------------------
 
     def on_draw(self):
+        arcade.set_window(self)
         self._sync()
+        self._sync_toolbar_height()
         self.clear(color=COL_BG)
         self._draw_world()
         self.gui_camera.use()
@@ -637,6 +1201,8 @@ class SceneEditor(arcade.Window):
         if self._library_drag is not None:
             self._draw_library_drag_ghost()
         for name in self.panels.floating_panels():
+            if name in self._panel_windows:
+                continue
             rect = self._panel_rect(name)
             self._draw_floating_frame(rect)
             self._draw_panel(name, rect)
@@ -657,6 +1223,8 @@ class SceneEditor(arcade.Window):
             self._draw_asset_picker()
         if self._gallery is not None:
             self._draw_gallery()
+        if self._online is not None:
+            self._draw_online()
 
         if self._screenshot_path is not None:
             image = arcade.get_image()
@@ -665,19 +1233,29 @@ class SceneEditor(arcade.Window):
             self._screenshot_path = None
         if self._self_test:
             self._self_test = False
-            self._self_test_result = _run_self_test(self)
+            self._self_test_running = True
+            try:
+                self._self_test_result = _run_self_test(self)
+            finally:
+                self._self_test_running = False
             arcade.exit()
         if self._exit_after_draw:
             self._exit_after_draw = False
             arcade.exit()
 
     def on_resize(self, width, height):
+        super().on_resize(width, height)
+        if hasattr(self, "_texts"):
+            self._texts.clear()
+            self._make_cameras()
         panels = getattr(self, "panels", None)
         if panels is not None:
             panels.resize(width, height)
+            self._sync_toolbar_height()
         if hasattr(self, "_library_height"):
+            toolbar_h = getattr(self, "_toolbar_h", TOOLBAR_H)
             maximum = max(
-                LIBRARY_MIN_H, height - TOOLBAR_H - STATUS_H - 180
+                LIBRARY_MIN_H, height - toolbar_h - STATUS_H - 180
             )
             self._library_height = int(
                 _clamp(self._library_height, LIBRARY_MIN_H, maximum)
@@ -911,10 +1489,11 @@ class SceneEditor(arcade.Window):
 
     def _draw_chrome(self):
         width, height = self.width, self.height
+        toolbar_h = getattr(self, "_toolbar_h", TOOLBAR_H)
         panel_bottom = STATUS_H
-        panel_top = height - TOOLBAR_H
+        panel_top = height - toolbar_h
 
-        arcade.draw_lbwh_rectangle_filled(0, panel_top, width, TOOLBAR_H, COL_PANEL)
+        arcade.draw_lbwh_rectangle_filled(0, panel_top, width, toolbar_h, COL_PANEL)
         arcade.draw_line(0, panel_top, width, panel_top, COL_BORDER, 1)
 
         for name in self.panels.docked_panels():
@@ -937,6 +1516,8 @@ class SceneEditor(arcade.Window):
             ("Открыть", self.action_open, True),
             ("Сохранить", self.action_save, True),
             ("Тест", self.action_test, self.doc.is_scene),
+            ("Онлайн", self.action_online, self.doc.is_scene),
+            ("Экран", self.action_fullscreen, True),
             ("Создать", self.action_add_object, self.doc.is_scene),
             (
                 "В префаб",
@@ -952,51 +1533,56 @@ class SceneEditor(arcade.Window):
         ]
 
     def _draw_toolbar(self):
-        width, height = self.width, self.height
-        top = height - TOOLBAR_H
+        _width, height = self.width, self.height
+        toolbar_h = getattr(self, "_toolbar_h", TOOLBAR_H)
+        top = height - toolbar_h
 
         hier_width = self.panels.width_of(PANEL_HIERARCHY)
         mode = "префаб" if self.doc.is_prefab else "сцена"
+        first_center = top + toolbar_h - TOOLBAR_PADDING - TOOLBAR_ROW_H / 2
         self.text(
             self._truncate(self.doc.title, hier_width - 96, 12),
-            12, top + TOOLBAR_H / 2,
+            12, first_center,
             COL_TEXT, 12, anchor_y="center", bold=True,
         )
         self.text(
-            mode, hier_width - 12, top + TOOLBAR_H / 2,
+            mode, hier_width - 12, first_center,
             COL_MUTED, 10, anchor_x="right", anchor_y="center",
         )
 
-        x = hier_width + 10
-        y = top + 9
-        button_height = TOOLBAR_H - 18
+        _height, rows = self._toolbar_layout()
+        button_height = TOOLBAR_ROW_H - 4
+        row_top = top + toolbar_h - TOOLBAR_PADDING
         self._buttons = []
-        for label, action, enabled in self._toolbar_items():
-            button_width = max(58, int(len(label) * 7.4) + 20)
-            hover = (
-                x <= self._mouse[0] <= x + button_width
-                and y <= self._mouse[1] <= y + button_height
-            )
-            if not enabled:
-                fill = COL_PANEL_ALT
-                color = COL_DIM
-            elif hover:
-                fill = COL_ACCENT
-                color = (255, 255, 255)
-            else:
-                fill = COL_PANEL_ALT
-                color = COL_TEXT
-            arcade.draw_lbwh_rectangle_filled(
-                x, y, button_width, button_height, fill
-            )
-            self.text(
-                label, x + button_width / 2, y + button_height / 2,
-                color, 12, anchor_x="center", anchor_y="center",
-            )
-            self._buttons.append(
-                ((x, y, x + button_width, y + button_height), action, enabled)
-            )
-            x += button_width + 6
+        for row in rows:
+            x = hier_width + 10
+            y = row_top - TOOLBAR_ROW_H + 2
+            for label, action, enabled, button_width in row:
+                hover = (
+                    x <= self._mouse[0] <= x + button_width
+                    and y <= self._mouse[1] <= y + button_height
+                )
+                if not enabled:
+                    fill = COL_PANEL_ALT
+                    color = COL_DIM
+                elif hover:
+                    fill = COL_ACCENT
+                    color = (255, 255, 255)
+                else:
+                    fill = COL_PANEL_ALT
+                    color = COL_TEXT
+                arcade.draw_lbwh_rectangle_filled(
+                    x, y, button_width, button_height, fill
+                )
+                self.text(
+                    label, x + button_width / 2, y + button_height / 2,
+                    color, 12, anchor_x="center", anchor_y="center",
+                )
+                self._buttons.append(
+                    ((x, y, x + button_width, y + button_height), action, enabled)
+                )
+                x += button_width + 6
+            row_top -= TOOLBAR_ROW_H + TOOLBAR_ROW_GAP
 
     # -- панели и их заголовки -------------------------------------------
 
@@ -1070,6 +1656,8 @@ class SceneEditor(arcade.Window):
         self.text(title, left + 12, top - 12, COL_MUTED, 11, bold=True)
         if name == PANEL_HIERARCHY:
             caption = str(self.doc.object_count())
+        elif self._file_editor is not None:
+            caption = self._file_editor["path"].name
         else:
             caption = "префаб" if self.doc.is_prefab else "сцена"
         self.text(
@@ -1125,7 +1713,8 @@ class SceneEditor(arcade.Window):
     def _library_max_height(self):
         return max(
             LIBRARY_MIN_H,
-            self.height - TOOLBAR_H - STATUS_H - 180,
+            self.height - getattr(self, "_toolbar_h", TOOLBAR_H)
+            - STATUS_H - 180,
         )
 
     def _library_columns(self):
@@ -1460,6 +2049,9 @@ class SceneEditor(arcade.Window):
             f"{kind_label}: {project_relative(entry['path'])}",
             seconds=6.0,
         )
+        # Текст открывается сразу по клику; перетаскивание сцены/префаба
+        # при этом продолжает работать, а двойной клик откроет сцену.
+        self._open_library_text(entry, quiet=True)
 
     def _library_open(self, entry):
         if entry["is_dir"]:
@@ -1502,10 +2094,16 @@ class SceneEditor(arcade.Window):
         }
 
     def _open_library_file_context(self, x, y, entry):
-        self._library_context = {
-            "x": x,
-            "y": y,
-            "items": [
+        items = []
+        if self._is_text_path(entry["path"]):
+            items.append(
+                (
+                    "Открыть в инспекторе",
+                    lambda: self._open_library_text(entry),
+                )
+            )
+            items.append(None)
+        items.extend([
                 ("Открыть", lambda: self._library_open(entry)),
                 None,
                 (
@@ -1521,7 +2119,11 @@ class SceneEditor(arcade.Window):
                 ),
                 None,
                 ("Удалить", lambda: self._library_begin_delete(entry)),
-            ],
+        ])
+        self._library_context = {
+            "x": x,
+            "y": y,
+            "items": items,
         }
 
     def _library_begin_rename(self, entry):
@@ -1541,6 +2143,7 @@ class SceneEditor(arcade.Window):
             self.set_status("Имя не изменилось", seconds=5.0)
             return
         self._library_update_open_path(entry["path"], target)
+        self._file_editor_rename_path(entry["path"], target)
         self._library_dir = target.parent
         self._library_refresh()
         self._library_selected = target.resolve()
@@ -1573,6 +2176,7 @@ class SceneEditor(arcade.Window):
             raise ValueError("Имя не совпало — удаление отменено")
         delete_library_entry(entry["path"])
         forgot = self._library_forget_open_path(entry["path"])
+        self._file_editor_forget_path(entry["path"])
         self._library_selected = None
         self._library_refresh()
         message = f"Удалено: {entry['name']}"
@@ -1986,6 +2590,406 @@ class SceneEditor(arcade.Window):
                 COL_BORDER,
             )
 
+    # -- текстовый файл в инспекторе --------------------------------------
+
+    @staticmethod
+    def _is_text_path(path) -> bool:
+        return Path(path).suffix.casefold() in TEXT_EXTENSIONS
+
+    def _open_library_text(self, entry, *, quiet=False):
+        """Открывает текстовый файл в правой панели вместо инспектора."""
+
+        if entry["is_dir"]:
+            return False
+        if not self._is_text_path(entry["path"]):
+            if not quiet:
+                self.set_status(
+                    f"Предпросмотр текста недоступен: {entry['name']}",
+                    seconds=6.0,
+                )
+            return False
+        self._open_file_editor(entry["path"])
+        return True
+
+    def _open_file_editor(self, path):
+        path = Path(path).resolve()
+        state = self._file_editors.get(path)
+        if state is None:
+            try:
+                raw = path.read_bytes()
+            except OSError as error:
+                self.set_status(
+                    f"Не удалось прочитать {path.name}: {error}",
+                    error=True, seconds=8.0,
+                )
+                return
+            if len(raw) > MAX_TEXT_FILE_BYTES:
+                self.set_status(
+                    f"{path.name}: файл больше "
+                    f"{MAX_TEXT_FILE_BYTES // (1024 * 1024)} МБ",
+                    error=True, seconds=8.0,
+                )
+                return
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                self.set_status(
+                    f"{path.name}: файл не в UTF-8, текстовый редактор "
+                    "его не открывает",
+                    error=True, seconds=8.0,
+                )
+                return
+            buffer = EditorTextBuffer(text)
+            state = {
+                "path": path,
+                "buffer": buffer,
+                "saved": buffer.text,
+                "newline": "\r\n" if b"\r\n" in raw else "\n",
+                "scroll_y": 0,
+                "scroll_x": 0,
+            }
+            self._file_editors[path] = state
+        self._file_editor = state
+        self._file_editor_selecting = False
+        self._file_editor_layout = None
+        self._file_editor_buttons = []
+        self.set_status(
+            f"{path.name} · Ctrl+S — сохранить · Esc — закрыть",
+            seconds=6.0,
+        )
+
+    def _file_editor_dirty(self, state=None) -> bool:
+        state = state or self._file_editor
+        if state is None:
+            return False
+        return state["buffer"].text != state["saved"]
+
+    def _save_file_editor(self):
+        state = self._file_editor
+        if state is None:
+            return
+        text = state["buffer"].text
+        if state["newline"] == "\r\n":
+            text = text.replace("\n", "\r\n")
+        path = state["path"]
+        try:
+            path.write_bytes(text.encode("utf-8"))
+        except OSError as error:
+            self.set_status(
+                f"Не удалось сохранить {path.name}: {error}",
+                error=True, seconds=8.0,
+            )
+            return
+        state["saved"] = state["buffer"].text
+        self.set_status(
+            f"Сохранено: {project_relative(path)}", ok=True, seconds=5.0
+        )
+        self._save_recovery()
+
+    def _close_file_editor(self):
+        state = self._file_editor
+        if state is None:
+            return
+        if self._file_editor_dirty(state):
+            self.set_status(
+                f"{state['path'].name}: несохранённый текст остался "
+                "в буфере — откройте файл снова или нажмите Ctrl+S",
+                seconds=7.0,
+            )
+        self._file_editor = None
+        self._file_editor_layout = None
+        self._file_editor_selecting = False
+        self._file_editor_buttons = []
+
+    def _file_editor_rename_path(self, source, target):
+        """Переносит кэш буферов при переименовании файла или папки."""
+
+        source = Path(source).resolve()
+        target = Path(target).resolve()
+        for path, state in list(self._file_editors.items()):
+            try:
+                relative = path.relative_to(source)
+            except ValueError:
+                continue
+            self._file_editors.pop(path, None)
+            moved = (
+                (target / relative).resolve()
+                if relative.parts else target
+            )
+            state["path"] = moved
+            self._file_editors[moved] = state
+
+    def _file_editor_forget_path(self, source):
+        source = Path(source).resolve()
+        removed = False
+        for path, state in list(self._file_editors.items()):
+            try:
+                path.relative_to(source)
+            except ValueError:
+                continue
+            self._file_editors.pop(path, None)
+            if self._file_editor is state:
+                self._file_editor = None
+                self._file_editor_layout = None
+            removed = True
+        return removed
+
+    # Заглушки под будущую IDE.  Их специально вызывают и отрисовка, и
+    # клавиатура, поэтому подсветку и автодополнение можно добавить, не
+    # переписывая текстовый редактор.
+
+    def _file_editor_syntax_spans(self, path, text):
+        """Возвращает [(start, end, color), ...] для подсветки синтаксиса.
+
+        Пока пусто: текст рисуется обычным цветом.  Будущая реализация
+        может разобрать ``text`` по расширению ``path`` и вернуть диапазоны.
+        """
+
+        return []
+
+    def _file_editor_completions(self, prefix, text, cursor):
+        """Возвращает список вариантов автодополнения для слова ``prefix``.
+
+        Пока пусто.  Вызывается по Ctrl+Space; интерфейс уже готов принять
+        список строк и вставить выбранный вариант.
+        """
+
+        return []
+
+    def _file_editor_autocomplete(self):
+        state = self._file_editor
+        if state is None:
+            return
+        buffer = state["buffer"]
+        start = buffer.cursor
+        text = buffer.text
+        while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+            start -= 1
+        prefix = text[start:buffer.cursor]
+        suggestions = self._file_editor_completions(
+            prefix, text, buffer.cursor
+        )
+        if not suggestions:
+            self.set_status(
+                "Автодополнение: заготовка подключена, словарь пока пуст",
+                seconds=4.0,
+            )
+            return
+        buffer.insert(suggestions[0][len(prefix):])
+
+    def _file_editor_copy(self, *, cut=False):
+        state = self._file_editor
+        if state is None:
+            return
+        selected = state["buffer"].selected_text()
+        if not selected:
+            return
+        self._file_editor_clipboard = selected
+        setter = getattr(self, "set_clipboard_text", None)
+        if setter is not None:
+            try:
+                setter(selected)
+            except Exception:
+                pass
+        if cut:
+            state["buffer"].backspace()
+
+    def _file_editor_paste(self):
+        state = self._file_editor
+        if state is None:
+            return
+        text = self._file_editor_clipboard
+        getter = getattr(self, "get_clipboard_text", None)
+        if getter is not None:
+            try:
+                clipboard = getter()
+            except Exception:
+                clipboard = ""
+            if clipboard:
+                text = clipboard
+        if text:
+            state["buffer"].insert(text)
+
+    def _file_editor_key(self, key, modifiers) -> bool:
+        """Обрабатывает клавиши текстового редактора.
+
+        ``False`` означает «эту клавишу отдаём глобальным командам» (F1,
+        F5, F6, F11), чтобы запуск теста и онлайн работали и из файла.
+        """
+
+        state = self._file_editor
+        if state is None:
+            return False
+        buffer = state["buffer"]
+        control = bool(modifiers & arcade.key.MOD_CTRL)
+        shift = bool(modifiers & arcade.key.MOD_SHIFT)
+
+        if control:
+            if key == arcade.key.S:
+                self._save_file_editor()
+                return True
+            if key == arcade.key.Z:
+                if shift:
+                    buffer.redo()
+                else:
+                    buffer.undo()
+                return True
+            if key == arcade.key.Y:
+                buffer.redo()
+                return True
+            if key == arcade.key.A:
+                buffer.select_all()
+                return True
+            if key == arcade.key.C:
+                self._file_editor_copy()
+                return True
+            if key == arcade.key.X:
+                self._file_editor_copy(cut=True)
+                return True
+            if key == arcade.key.V:
+                self._file_editor_paste()
+                return True
+            if key == arcade.key.SPACE:
+                self._file_editor_autocomplete()
+                return True
+            if key == arcade.key.MINUS:
+                self._file_editor_font_shrink()
+                return True
+            if key in (arcade.key.EQUAL, arcade.key.PLUS):
+                self._file_editor_font_grow()
+                return True
+            if key == arcade.key.KEY_0:
+                self._file_editor_set_font_size(EDITOR_FONT_SIZE)
+                return True
+
+        if key in (
+            arcade.key.F1, arcade.key.F5, arcade.key.F6, arcade.key.F11,
+        ):
+            return False
+        if key == arcade.key.ESCAPE:
+            self._close_file_editor()
+        elif key == arcade.key.ENTER:
+            buffer.insert("\n")
+        elif key == arcade.key.TAB:
+            buffer.insert("    ")
+        elif key == arcade.key.BACKSPACE:
+            buffer.backspace()
+        elif key == arcade.key.DELETE:
+            buffer.delete()
+        elif key == arcade.key.LEFT:
+            buffer.move(-1, extend=shift)
+        elif key == arcade.key.RIGHT:
+            buffer.move(1, extend=shift)
+        elif key == arcade.key.UP:
+            buffer.move_line(-1, extend=shift)
+        elif key == arcade.key.DOWN:
+            buffer.move_line(1, extend=shift)
+        elif key == arcade.key.HOME:
+            if control:
+                buffer.move_document_start(extend=shift)
+            else:
+                buffer.move_home(extend=shift)
+        elif key == arcade.key.END:
+            if control:
+                buffer.move_document_end(extend=shift)
+            else:
+                buffer.move_end(extend=shift)
+        elif key == arcade.key.PAGEUP:
+            buffer.move_line(-10, extend=shift)
+        elif key == arcade.key.PAGEDOWN:
+            buffer.move_line(10, extend=shift)
+        return True
+
+    def _file_editor_index_at(self, x, y) -> int:
+        layout = self._file_editor_layout
+        state = self._file_editor
+        if layout is None or state is None:
+            return state["buffer"].cursor if state is not None else 0
+        line = layout["line_start"] + int(
+            (layout["text_top"] - y) // layout["line_h"]
+        )
+        column = layout["col_start"] + int(
+            (x - layout["text_left"]) / layout["char_w"] + 0.5
+        )
+        return state["buffer"].index_at(line, column)
+
+    def _file_editor_press(self, x, y, button, modifiers=0) -> bool:
+        if self._file_editor is None:
+            return False
+        for left, bottom, right, top, action in self._file_editor_buttons:
+            if left <= x <= right and bottom <= y <= top:
+                action()
+                return True
+        layout = self._file_editor_layout
+        if layout is None:
+            return False
+        if not (
+            layout["text_left"] <= x <= layout["text_right"]
+            and layout["text_bottom"] <= y <= layout["text_top"]
+        ):
+            return False
+        buffer = self._file_editor["buffer"]
+        index = self._file_editor_index_at(x, y)
+        extend = bool(modifiers & arcade.key.MOD_SHIFT)
+        buffer.set_cursor(index, extend=extend)
+        self._file_editor_selecting = True
+        return True
+
+    def _file_editor_drag(self, x, y):
+        state = self._file_editor
+        if state is None or not self._file_editor_selecting:
+            return
+        state["buffer"].set_cursor(
+            self._file_editor_index_at(x, y), extend=True
+        )
+
+    def _file_editor_scroll(self, scroll_y):
+        state = self._file_editor
+        if state is None:
+            return
+        layout = self._file_editor_layout or {}
+        visible = max(1, int(layout.get("visible_rows", 1)))
+        lines = max(1, int(layout.get("line_count", 1)))
+        maximum = max(0, lines - visible)
+        state["scroll_y"] = int(_clamp(
+            state["scroll_y"] - int(scroll_y), 0, maximum
+        ))
+
+    def _editor_char_width(self) -> float:
+        """Реальная ширина моноширинного символа при текущем размере."""
+
+        size = int(self._file_editor_font_size)
+        cached = self._editor_metrics.get(size)
+        if cached is None:
+            sample = arcade.Text(
+                "0" * 32, 0, 0, font_size=size, font_name=EDITOR_FONT,
+                bold=EDITOR_FONT_BOLD,
+            )
+            cached = max(1.0, sample.content_width / 32)
+            self._editor_metrics[size] = cached
+        return cached
+
+    def _editor_line_height(self) -> float:
+        return max(
+            10.0, round(self._file_editor_font_size * EDITOR_LINE_HEIGHT_RATIO)
+        )
+
+    def _file_editor_set_font_size(self, size):
+        size = int(_clamp(
+            int(size), EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX
+        ))
+        if size == self._file_editor_font_size:
+            return
+        self._file_editor_font_size = size
+        self._file_editor_layout = None
+        self.set_status(f"Шрифт редактора: {size} px", seconds=3.0)
+
+    def _file_editor_font_shrink(self):
+        self._file_editor_set_font_size(self._file_editor_font_size - 1)
+
+    def _file_editor_font_grow(self):
+        self._file_editor_set_font_size(self._file_editor_font_size + 1)
+
     def _inspector_fields(self, index):
         view = self.doc.view(index)
         rows = []
@@ -2120,6 +3124,8 @@ class SceneEditor(arcade.Window):
                 )
 
         scripting = view.get("scripting")
+        if object_type == "camera":
+            add("network_camera", "Сеть", "камера всегда локальная")
         supports_scripting = "scripting" in OBJECT_TYPE_RULES.get(
             object_type, {}
         ).get("allowed", ())
@@ -2139,12 +3145,30 @@ class SceneEditor(arcade.Window):
                     ),
                 ),
             )
-            network = scripting.get("network") if isinstance(scripting, dict) else None
-            if isinstance(network, dict):
-                add(
-                    "network", "Сеть",
-                    f"{network.get('authority', '?')} / {network.get('replication', '?')}",
+            if object_type != "camera":
+                from net.directives import DEFAULT_NETWORK
+
+                network = (
+                    scripting.get("network")
+                    if isinstance(scripting, dict) else None
                 )
+                values = dict(DEFAULT_NETWORK)
+                if isinstance(network, dict):
+                    values.update(network)
+                for axis, label in (
+                    ("authority", "Сеть: авторитет"),
+                    ("replication", "Сеть: репликация"),
+                    ("prediction", "Сеть: предсказание"),
+                    ("input", "Сеть: ввод"),
+                ):
+                    current = values.get(axis, "—")
+                    add(
+                        f"network_{axis}", label, f"{current}  ⇄",
+                        on_pick=lambda axis=axis: self._cycle_network_axis(
+                            index, axis
+                        ),
+                        path=("scripting", "network", axis),
+                    )
 
         components = [
             name for name in custom_component_names(view)
@@ -2180,9 +3204,240 @@ class SceneEditor(arcade.Window):
         return rows
 
 
+    def _draw_file_editor(self, rect):
+        state = self._file_editor
+        buffer = state["buffer"]
+        path = state["path"]
+        left, bottom, right, top = rect
+        width = right - left
+        dirty = self._file_editor_dirty(state)
+        font_size = int(self._file_editor_font_size)
+        char_w = self._editor_char_width()
+        line_h = self._editor_line_height()
+        gutter_size = max(8, font_size - 2)
+
+        y = top - HEADER_H
+        header_bottom = y - EDITOR_HEADER_H
+        arcade.draw_lbwh_rectangle_filled(
+            left, header_bottom, width, EDITOR_HEADER_H, COL_PANEL_ALT
+        )
+        arcade.draw_line(
+            left, header_bottom, right, header_bottom, COL_BORDER, 1
+        )
+
+        title = ("● " if dirty else "") + path.name
+        self.text(
+            self._truncate(title, width - 140, 12),
+            left + 12, y - 10, COL_CONTOUR if dirty else COL_TEXT, 12,
+            bold=True,
+        )
+        self.text(
+            self._truncate(project_relative(path), width - 40, 10),
+            left + 12, y - 30, COL_DIM, 10,
+        )
+
+        self._file_editor_buttons = []
+
+        def button(bx0, by0, bx1, by1, label, action, accent=False):
+            hover = (
+                bx0 <= self._mouse[0] <= bx1
+                and by0 <= self._mouse[1] <= by1
+            )
+            fill = COL_PANEL_HOVER if hover else COL_BG
+            color = COL_SELECT if accent else COL_MUTED
+            arcade.draw_lbwh_rectangle_filled(
+                bx0, by0, bx1 - bx0, by1 - by0, fill
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                bx0, by0, bx1 - bx0, by1 - by0, COL_BORDER, 1
+            )
+            self.text(
+                label, (bx0 + bx1) / 2, (by0 + by1) / 2,
+                color, 10, anchor_x="center", anchor_y="center",
+            )
+            self._file_editor_buttons.append((bx0, by0, bx1, by1, action))
+
+        button(
+            right - 94, y - 34, right - 34, y - 10,
+            "Сохранить", self._save_file_editor, accent=True,
+        )
+        button(
+            right - 28, y - 34, right - 8, y - 10,
+            "×", self._close_file_editor,
+        )
+
+        body_top = header_bottom - 4
+        body_bottom = bottom + 22
+        arcade.draw_lbwh_rectangle_filled(
+            left + 6, body_bottom, width - 12,
+            max(1, body_top - body_bottom), COL_BG
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left + 6, body_bottom, width - 12,
+            max(1, body_top - body_bottom), COL_BORDER, 1
+        )
+
+        lines = buffer.text.split("\n")
+        line_count = max(1, len(lines))
+        starts = buffer.line_starts()
+        available_height = max(1.0, body_top - body_bottom - 4)
+        visible_rows = max(1, int(available_height // line_h))
+        maximum_scroll = max(0, line_count - visible_rows)
+        cursor_line, cursor_col = buffer.line_col()
+        scroll_y = int(_clamp(
+            state.get("scroll_y", 0), 0, maximum_scroll
+        ))
+        if cursor_line < scroll_y:
+            scroll_y = cursor_line
+        elif cursor_line >= scroll_y + visible_rows:
+            scroll_y = cursor_line - visible_rows + 1
+        state["scroll_y"] = scroll_y
+
+        digits = max(2, len(str(line_count)))
+        gutter_right = left + 10 + digits * char_w + 10
+        text_left = gutter_right + 8
+        text_right = right - 10
+        visible_cols = max(1, int((text_right - text_left) // char_w))
+        scroll_x = max(0, int(state.get("scroll_x", 0)))
+        if cursor_col < scroll_x:
+            scroll_x = cursor_col
+        elif cursor_col >= scroll_x + visible_cols:
+            scroll_x = cursor_col - visible_cols + 2
+        state["scroll_x"] = scroll_x
+
+        arcade.draw_line(
+            gutter_right, body_bottom + 1, gutter_right, body_top - 1,
+            COL_BORDER, 1,
+        )
+
+        selection_start, selection_end = buffer.selection_bounds()
+        spans = self._file_editor_syntax_spans(path, buffer.text)
+        for offset in range(visible_rows):
+            line_index = scroll_y + offset
+            if line_index >= line_count:
+                break
+            line_top = body_top - offset * line_h
+            line_bottom = line_top - line_h
+            line = lines[line_index]
+            line_start = starts[line_index]
+            line_end = line_start + len(line)
+
+            select_from = max(selection_start, line_start)
+            select_to = min(selection_end, line_end)
+            if select_from < select_to:
+                col_from = max(0, select_from - line_start - scroll_x)
+                col_to = min(
+                    visible_cols, select_to - line_start - scroll_x
+                )
+                if col_to > col_from:
+                    arcade.draw_lbwh_rectangle_filled(
+                        text_left + col_from * char_w,
+                        line_bottom + 2,
+                        (col_to - col_from) * char_w,
+                        line_h - 2,
+                        COL_ACCENT_SOFT,
+                    )
+
+            self.text(
+                str(line_index + 1), left + 10, line_top - 2,
+                COL_DIM, gutter_size, anchor_y="top", font_name=EDITOR_FONT,
+            )
+
+            pieces = []
+            cursor_at = 0
+            for span_start, span_end, color in spans:
+                if span_end <= line_start or span_start >= line_end:
+                    continue
+                piece_from = max(cursor_at, span_start - line_start)
+                piece_to = min(len(line), span_end - line_start)
+                if piece_from > cursor_at:
+                    pieces.append((cursor_at, piece_from, COL_TEXT))
+                if piece_to > piece_from:
+                    pieces.append((piece_from, piece_to, color))
+                cursor_at = max(cursor_at, piece_to)
+            if cursor_at < len(line):
+                pieces.append((cursor_at, len(line), COL_TEXT))
+            if not pieces and line:
+                pieces = [(0, len(line), COL_TEXT)]
+
+            for piece_from, piece_to, color in pieces:
+                draw_from = max(piece_from, scroll_x)
+                draw_to = min(piece_to, scroll_x + visible_cols)
+                if draw_to <= draw_from:
+                    continue
+                self.text(
+                    line[draw_from:draw_to],
+                    text_left + (draw_from - scroll_x) * char_w,
+                    line_top - 2, color, font_size,
+                    anchor_y="top", font_name=EDITOR_FONT,
+                    bold=EDITOR_FONT_BOLD,
+                )
+
+            if line_index == cursor_line:
+                cursor_x = text_left + (
+                    cursor_col - scroll_x
+                ) * char_w
+                if text_left <= cursor_x <= text_right:
+                    # Каретка прижата к низу строки и заметно толще
+                    # обычной линии: тонкая полоска терялась на тёмном
+                    # фоне рядом с жирным шрифтом.
+                    arcade.draw_line(
+                        cursor_x, line_bottom + 1, cursor_x, line_top - 4,
+                        COL_CARET, 3,
+                    )
+
+        if line_count > visible_rows:
+            track_top = body_top - 2
+            track_bottom = body_bottom + 2
+            track_height = track_top - track_bottom
+            thumb_height = max(
+                14.0, track_height * visible_rows / line_count
+            )
+            maximum_scroll = max(1, line_count - visible_rows)
+            thumb_top = track_top - (
+                track_height - thumb_height
+            ) * (scroll_y / maximum_scroll)
+            arcade.draw_lbwh_rectangle_filled(
+                right - 9, thumb_top - thumb_height, 3, thumb_height,
+                COL_BORDER,
+            )
+
+        self._file_editor_layout = {
+            "text_left": text_left,
+            "text_right": text_right,
+            "text_top": body_top,
+            "text_bottom": body_bottom,
+            "char_w": char_w,
+            "line_h": line_h,
+            "line_start": scroll_y,
+            "col_start": scroll_x,
+            "visible_rows": visible_rows,
+            "line_count": line_count,
+        }
+        self.text(
+            self._truncate(
+                "Ctrl+S — сохранить · Esc — закрыть",
+                width - 88, 9,
+            ),
+            left + 12, bottom + 7, COL_DIM, 9,
+            anchor_y="bottom",
+        )
+        button(
+            right - 62, bottom + 4, right - 36, bottom + 20,
+            "A−", self._file_editor_font_shrink,
+        )
+        button(
+            right - 32, bottom + 4, right - 8, bottom + 20,
+            "A+", self._file_editor_font_grow,
+        )
+
     def _draw_inspector(self, rect):
         left, bottom, right, top = rect
         width = right - left
+
+        if self._file_editor is not None:
+            self._draw_file_editor(rect)
+            return
 
         y = top - HEADER_H
         self._insp_rows = []
@@ -2246,14 +3501,21 @@ class SceneEditor(arcade.Window):
                 label_x = left + 18
 
             center = row_bottom + ROW_H / 2
-            self.text(row["label"], label_x, center, COL_MUTED, 11, anchor_y="center")
+            label_width = max(70, int(width * 0.48) - (label_x - left))
+            self.text(
+                self._truncate(row["label"], label_width, 11),
+                label_x, center, COL_MUTED, 11, anchor_y="center",
+            )
 
+            value_width = max(70, width - label_width - (label_x - left) - 24)
             if editing:
                 value_color = (255, 255, 255)
-                value_text = self._edit["buffer"] + "▏"
+                value_text = self._truncate(
+                    self._edit["buffer"] + "▏", value_width, 11
+                )
             else:
                 value_color = COL_TEXT if editable else COL_DIM
-                value_text = self._truncate(row["value"], width - 140, 11)
+                value_text = self._truncate(row["value"], value_width, 11)
             if editable and not editing:
                 value_color = COL_SELECT
             self.text(
@@ -2311,12 +3573,18 @@ class SceneEditor(arcade.Window):
     def _draw_status(self):
         width = self.width
         text, color = self._status_message()
-        self.text(self._truncate(text, width - 320, 11), 12, STATUS_H / 2, color, 11, anchor_y="center")
-
         world_x, world_y = self.screen_to_world(*self._mouse)
+        right = (
+            f"x {world_x:.1f}   y {world_y:.1f}      "
+            f"масштаб {self.cam_zoom * 100:.0f}%"
+        )
+        reserved = int(len(right) * 6.2) + 36
         self.text(
-            f"x {world_x:.1f}   y {world_y:.1f}      масштаб {self.cam_zoom * 100:.0f}%",
-            width - 12, STATUS_H / 2, COL_DIM, 11,
+            self._truncate(text, max(80, width - reserved - 24), 11),
+            12, STATUS_H / 2, color, 11, anchor_y="center",
+        )
+        self.text(
+            right, width - 12, STATUS_H / 2, COL_DIM, 11,
             anchor_x="right", anchor_y="center",
         )
 
@@ -2327,24 +3595,292 @@ class SceneEditor(arcade.Window):
             0, 0, self.width, self.height, (0, 0, 0, 150)
         )
 
-    def _draw_help(self):
-        self._modal_background()
-        width = 640
-        height = min(640, self.height - 80)
+    def _help_geometry(self):
+        width = min(760, self.width - 40)
+        height = min(680, self.height - 80)
         left = (self.width - width) / 2
         bottom = (self.height - height) / 2
+        visible = max(1, int((height - 104) // 22))
+        return left, bottom, width, height, visible
+
+    def _help_max_scroll(self):
+        _left, _bottom, _width, _height, visible = self._help_geometry()
+        return max(0, len(SHORTCUTS) - visible)
+
+    def _draw_help(self):
+        self._modal_background()
+        left, bottom, width, height, visible = self._help_geometry()
+        maximum = max(0, len(SHORTCUTS) - visible)
+        self._help_scroll = int(_clamp(
+            self._help_scroll, 0, maximum
+        ))
         arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, COL_PANEL)
         arcade.draw_lbwh_rectangle_outline(left, bottom, width, height, COL_ACCENT, 1)
 
-        self.text("Редактор сцен pyengine", left + 24, bottom + height - 24, COL_TEXT, 16, bold=True)
-        y = bottom + height - 60
-        for keys, description in SHORTCUTS:
-            self.text(keys, left + 24, y, COL_SELECT, 11)
-            self.text(description, left + 250, y, COL_TEXT, 11)
-            y -= 22
         self.text(
-            "Любая клавиша — закрыть", left + 24, bottom + 16, COL_DIM, 11
+            "Редактор сцен pyengine", left + 24, bottom + height - 24,
+            COL_TEXT, 16, bold=True,
         )
+        key_column = 232
+        description_x = left + 24 + key_column
+        description_width = max(80, width - key_column - 48)
+        y = bottom + height - 60
+        for keys, description in SHORTCUTS[
+            self._help_scroll:self._help_scroll + visible
+        ]:
+            self.text(
+                self._truncate(keys, key_column - 16, 11),
+                left + 24, y, COL_SELECT, 11,
+            )
+            self.text(
+                self._truncate(description, description_width, 11),
+                description_x, y, COL_TEXT, 11,
+            )
+            y -= 22
+        if maximum > 0:
+            track_top = bottom + height - 52
+            track_bottom = bottom + 46
+            track_height = max(1.0, track_top - track_bottom)
+            thumb_height = max(
+                18.0, track_height * visible / max(1, len(SHORTCUTS))
+            )
+            offset = (
+                (track_height - thumb_height)
+                * self._help_scroll / maximum
+            )
+            arcade.draw_lbwh_rectangle_filled(
+                left + width - 10, track_top - thumb_height - offset,
+                3, thumb_height, COL_BORDER,
+            )
+        self.text(
+            "Колесо / ↑ ↓ — прокрутка · Esc или F1 — закрыть",
+            left + 24, bottom + 16, COL_DIM, 11,
+        )
+
+    def _online_geometry(self):
+        width = min(620, self.width - 40)
+        height = min(430, self.height - 60)
+        left = (self.width - width) / 2
+        bottom = (self.height - height) / 2
+        top = bottom + height
+        mode_host = (left + 24, top - 114, left + 184, top - 84)
+        mode_join = (left + 196, top - 114, left + 356, top - 84)
+        field_top = top - 132
+        fields = []
+        for row in range(4):
+            row_top = field_top - row * 46
+            fields.append((
+                left + 170, row_top - 30, left + width - 24, row_top
+            ))
+        cancel = (left + width - 112, bottom + 18, left + width - 24, bottom + 50)
+        start = (
+            left + width - 272, bottom + 18, left + width - 124, bottom + 50
+        )
+        return {
+            "panel": (left, bottom, left + width, top),
+            "mode_host": mode_host,
+            "mode_join": mode_join,
+            "fields": fields,
+            "start": start,
+            "cancel": cancel,
+        }
+
+    def _draw_online(self):
+        self._modal_background()
+        state = self._online
+        geometry = self._online_geometry()
+        left, bottom, right, top = geometry["panel"]
+        arcade.draw_lbwh_rectangle_filled(
+            left, bottom, right - left, top - bottom, COL_PANEL
+        )
+        arcade.draw_lbwh_rectangle_outline(
+            left, bottom, right - left, top - bottom, COL_ACCENT, 1
+        )
+
+        self.text(
+            "Сетевая игра", left + 24, top - 26, COL_TEXT, 16, bold=True
+        )
+        self.text(
+            "Сцена сохраняется и запускается в отдельном окне.",
+            left + 24, top - 52, COL_MUTED, 11,
+        )
+
+        for key, label in (("host", "Хост"), ("join", "Подключиться")):
+            x0, y0, x1, y1 = geometry[f"mode_{key}"]
+            active = state["mode"] == key
+            arcade.draw_lbwh_rectangle_filled(
+                x0, y0, x1 - x0, y1 - y0,
+                COL_ACCENT if active else COL_PANEL_ALT,
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                x0, y0, x1 - x0, y1 - y0, COL_BORDER, 1
+            )
+            self.text(
+                label, (x0 + x1) / 2, (y0 + y1) / 2,
+                (255, 255, 255) if active else COL_TEXT, 12,
+                anchor_x="center", anchor_y="center",
+            )
+
+        fields = (
+            ("host", "Хост"),
+            ("port", "Порт"),
+            ("name", "Имя"),
+            ("max_players", "Игроков"),
+        )
+        for position, (key, label) in enumerate(fields):
+            x0, y0, x1, y1 = geometry["fields"][position]
+            self.text(
+                label, left + 24, (y0 + y1) / 2, COL_MUTED, 11,
+                anchor_y="center",
+            )
+            focused = state["focus"] == position
+            arcade.draw_lbwh_rectangle_filled(
+                x0, y0, x1 - x0, y1 - y0, COL_BG
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                x0, y0, x1 - x0, y1 - y0,
+                COL_ACCENT if focused else COL_BORDER, 1,
+            )
+            value = state[key] + ("▏" if focused else "")
+            self.text(
+                self._truncate(value, x1 - x0 - 16, 12),
+                x0 + 8, (y0 + y1) / 2, COL_TEXT, 12, anchor_y="center",
+            )
+
+        start_left = geometry["start"][0]
+        hint = "Tab — следующее поле · Enter — запустить · Esc — отмена"
+        hint_width = max(80, start_left - (left + 24) - 16)
+        self.text(
+            self._truncate(hint, hint_width, 11),
+            left + 24, bottom + 64, COL_DIM, 11,
+        )
+        if state["error"]:
+            self.text(
+                self._truncate(state["error"], right - left - 48, 11),
+                left + 24, bottom + 86, COL_ERROR, 11,
+            )
+
+        for key, label, color in (
+            ("cancel", "Отмена", COL_PANEL_ALT),
+            ("start", "Запустить", COL_ACCENT),
+        ):
+            x0, y0, x1, y1 = geometry[key]
+            hover = (
+                x0 <= self._mouse[0] <= x1 and y0 <= self._mouse[1] <= y1
+            )
+            fill = COL_ACCENT if key == "start" and hover else color
+            arcade.draw_lbwh_rectangle_filled(
+                x0, y0, x1 - x0, y1 - y0, fill
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                x0, y0, x1 - x0, y1 - y0, COL_BORDER, 1
+            )
+            self.text(
+                label, (x0 + x1) / 2, (y0 + y1) / 2,
+                (255, 255, 255) if key == "start" else COL_TEXT, 12,
+                anchor_x="center", anchor_y="center",
+            )
+
+    def _online_press(self, x, y):
+        state = self._online
+        geometry = self._online_geometry()
+
+        for key, mode in (("mode_host", "host"), ("mode_join", "join")):
+            x0, y0, x1, y1 = geometry[key]
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                state["mode"] = mode
+                state["replace"] = True
+                state["focus"] = 1 if mode == "host" else 0
+                state["error"] = ""
+                return
+
+        for position, (x0, y0, x1, y1) in enumerate(geometry["fields"]):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                state["focus"] = position
+                state["replace"] = True
+                state["error"] = ""
+                return
+
+        for key, action in (
+            ("cancel", self._close_online),
+            ("start", self._online_start),
+        ):
+            x0, y0, x1, y1 = geometry[key]
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                action()
+                return
+
+    def _close_online(self):
+        self._online = None
+        self._online_buttons = []
+
+    def _online_key(self, key, modifiers):
+        state = self._online
+        if key == arcade.key.ESCAPE:
+            self._close_online()
+            return
+        if key == arcade.key.ENTER:
+            self._online_start()
+            return
+        if key == arcade.key.TAB:
+            shift = bool(modifiers & arcade.key.MOD_SHIFT)
+            state["focus"] = (
+                state["focus"] + (-1 if shift else 1)
+            ) % 4
+            state["replace"] = True
+            return
+        if key == arcade.key.BACKSPACE:
+            field = self._online_field_key()
+            state[field] = state[field][:-1]
+            state["replace"] = False
+
+    def _online_field_key(self):
+        return ("host", "port", "name", "max_players")[
+            self._online["focus"]
+        ]
+
+    def _online_text(self, text):
+        state = self._online
+        key = self._online_field_key()
+        if key in ("port", "max_players"):
+            text = "".join(character for character in text if character.isdigit())
+        elif key == "host":
+            text = text.replace(" ", "")
+        if not text:
+            return
+        if state["replace"]:
+            state[key] = text
+            state["replace"] = False
+        else:
+            state[key] += text
+
+    def _online_start(self):
+        state = self._online
+        try:
+            command = build_network_command(
+                self.doc.path,
+                state["mode"],
+                host=state["host"],
+                port=state["port"],
+                player_name=state["name"],
+                max_players=state["max_players"],
+            )
+        except (TypeError, ValueError) as error:
+            state["error"] = str(error)
+            return
+        try:
+            self.doc.save()
+        except (TypeError, ValueError, OSError) as error:
+            state["error"] = f"Не удалось сохранить сцену: {error}"
+            return
+        self._force_save = False
+        self._library_refresh()
+        label = (
+            "Онлайн (хост)" if state["mode"] == "host"
+            else "Онлайн (подключение)"
+        )
+        self._close_online()
+        self._launch_command(command, label, self.doc.title)
 
     def _draw_prompt(self):
         self._modal_background()
@@ -3432,6 +4968,7 @@ class SceneEditor(arcade.Window):
         self._force_save = False
         self.set_status(f"Сохранено: {self.doc.title}", ok=True)
         self._library_refresh()
+        self._save_recovery()
 
     def _save_current(self):
         try:
@@ -3449,6 +4986,7 @@ class SceneEditor(arcade.Window):
         self._force_save = False
         self.set_status(f"Сохранено: {self.doc.title}", ok=True)
         self._library_refresh()
+        self._save_recovery()
 
     def action_test(self):
         """Сохраняет сцену и запускает её в отладочном режиме движка."""
@@ -3469,6 +5007,47 @@ class SceneEditor(arcade.Window):
             return
         self._save_and_test()
 
+    def action_online(self):
+        """Открывает настройку сетевой игры для текущей сцены."""
+
+        if not self.doc.is_scene:
+            self.set_status(
+                "Онлайн запускается только для сцены, не для префаба",
+                error=True,
+            )
+            return
+        if self.doc.path is None:
+            self._prompt = {
+                "title": "Сохранить сцену для онлайна",
+                "hint": "Сцена будет сохранена, затем откроется настройка сети.",
+                "buffer": "access/scenes/new_scene.json",
+                "on_submit": self._save_then_online,
+            }
+            return
+        self._open_online()
+
+    def _open_online(self):
+        self._online = {
+            "mode": "host",
+            "host": "127.0.0.1",
+            "port": "7777",
+            "name": "player",
+            "max_players": "8",
+            "focus": 0,
+            "replace": True,
+            "error": "",
+        }
+        self._online_buttons = []
+
+    def _save_then_online(self, path_text):
+        path_text = (path_text or "").strip()
+        if not path_text:
+            raise ValueError("Пустой путь")
+        self.doc.save(path_text)
+        self._force_save = False
+        self._library_refresh()
+        self._open_online()
+
     def _save_and_test(self, path_text=None):
         path_text = (path_text or "").strip() or None
         try:
@@ -3485,21 +5064,28 @@ class SceneEditor(arcade.Window):
         self._library_refresh()
         self._launch_test(target)
 
-    def _launch_test(self, path):
+    def _launch_command(self, command, label, title):
         try:
             process = subprocess.Popen(
-                build_debug_command(path),
+                command,
                 cwd=str(PROJECT_DIR),
             )
         except OSError as error:
             self.set_status(
-                f"Не удалось запустить тест: {error}", error=True, seconds=10.0
+                f"Не удалось запустить {label.lower()}: {error}",
+                error=True, seconds=10.0,
             )
             return
         self._test_process = process
+        self._process_label = label
         self.set_status(
-            f"Тест запущен: {self.doc.title} (PID {process.pid})",
+            f"{label} запущен: {title} (PID {process.pid})",
             ok=True, seconds=8.0,
+        )
+
+    def _launch_test(self, path):
+        self._launch_command(
+            build_debug_command(path), "Тест", self.doc.title
         )
 
     def action_create_prefab(self):
@@ -3565,6 +5151,7 @@ class SceneEditor(arcade.Window):
 
     def action_help(self):
         self._help = True
+        self._help_scroll = 0
 
     # -- правка полей -----------------------------------------------------
 
@@ -3605,6 +5192,61 @@ class SceneEditor(arcade.Window):
             self.doc.clear_parent(index)
             return
         self.doc.set_parent_name(index, text)
+
+    def _cycle_network_axis(self, index, axis):
+        """Переключает ось ``scripting.network`` на следующую совместимую опцию.
+
+        Сетевые роли — фиксированный набор значений, поэтому ввод с
+        клавиатуры здесь не нужен: клик по строке перебирает готовые
+        варианты.  Несовместимые комбинации пропускаются, а если таких нет,
+        в статусбар выводится причина.
+        """
+
+        from net.directives import (
+            AXIS_VALUES,
+            DEFAULT_NETWORK,
+            parse_network_directives,
+        )
+
+        view = self.doc.view(index)
+        scripting = view.get("scripting")
+        network = (
+            dict(scripting.get("network") or {})
+            if isinstance(scripting, dict) else {}
+        )
+        values = dict(DEFAULT_NETWORK)
+        values.update(network)
+        options = list(AXIS_VALUES[axis])
+        current = values.get(axis)
+        if current in options:
+            start = options.index(current)
+            order = options[start + 1:] + options[:start + 1]
+        else:
+            order = list(options)
+
+        last_error = None
+        for candidate in order:
+            if candidate == current:
+                continue
+            trial = dict(values)
+            trial[axis] = candidate
+            try:
+                parse_network_directives(trial)
+            except (TypeError, ValueError) as error:
+                last_error = error
+                continue
+            network[axis] = candidate
+            self.doc.set_field(index, ("scripting", "network"), network)
+            self._after_field_change(index)
+            self.set_status(
+                f"{axis} → {candidate}", ok=True, seconds=2.0
+            )
+            return
+        self.set_status(
+            str(last_error) if last_error
+            else f"{axis}: нет других значений",
+            error=True, seconds=6.0,
+        )
 
     def _set_trigger_filter(self, index, field_name, text):
         values = [part.strip() for part in text.split(",") if part.strip()]
@@ -3679,20 +5321,32 @@ class SceneEditor(arcade.Window):
             if code is not None:
                 self._test_process = None
                 self.set_status(
-                    f"Тест завершён (код {code})",
+                    f"{self._process_label} завершён (код {code})",
                     ok=code == 0,
                     error=code != 0,
                     seconds=6.0,
                 )
         self._sync()
+        self._maybe_save_recovery()
+
+    def on_close(self):
+        self._save_recovery()
+        for name in list(self._panel_windows):
+            self._close_panel_window(name)
+        super().on_close()
 
     def on_mouse_motion(self, x, y, dx, dy):
         self._mouse = (x, y)
 
     def on_mouse_press(self, x, y, button, modifiers):
         self._mouse = (x, y)
+        self._file_editor_selecting = False
         if self._help:
             self._help = False
+            return
+        if self._online is not None:
+            if button == arcade.MOUSE_BUTTON_LEFT:
+                self._online_press(x, y)
             return
         if self._prompt is not None:
             return
@@ -3782,6 +5436,8 @@ class SceneEditor(arcade.Window):
             self._box = [world_x, world_y, world_x, world_y]
             return
 
+        if self._file_editor is not None:
+            self._close_file_editor()
         if modifiers & arcade.key.MOD_SHIFT:
             self.doc.select(index, add=True)
         elif index not in self.doc.selection:
@@ -3804,6 +5460,9 @@ class SceneEditor(arcade.Window):
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
         self._mouse = (x, y)
+        if self._file_editor is not None and self._file_editor_selecting:
+            self._file_editor_drag(x, y)
+            return
         if self._library_resize is not None:
             start_y = self._library_resize["start_y"]
             start_height = self._library_resize["start_height"]
@@ -3873,6 +5532,7 @@ class SceneEditor(arcade.Window):
             self._move_sprite(index, start_x + delta_x, start_y + delta_y)
 
     def on_mouse_release(self, x, y, button, modifiers):
+        self._file_editor_selecting = False
         if self._library_drag is not None and button == arcade.MOUSE_BUTTON_LEFT:
             self._library_release(x, y)
         if self._library_resize is not None:
@@ -3909,6 +5569,14 @@ class SceneEditor(arcade.Window):
         if self._pan is not None:
             # Пока камера «схвачена» СКМ/ПКМ, колесо не должно менять
             # масштаб: иначе точка захвата уезжает под курсором.
+            return
+        if self._help:
+            maximum = self._help_max_scroll()
+            self._help_scroll = int(_clamp(
+                self._help_scroll - int(scroll_y), 0, maximum
+            ))
+            return
+        if self._online is not None:
             return
         if self._component_form is not None:
             self._component_form_scroll(scroll_y)
@@ -3954,6 +5622,9 @@ class SceneEditor(arcade.Window):
         panel = self._panel_at(x, y)
         if panel == PANEL_HIERARCHY:
             self._hier_scroll = max(0, self._hier_scroll - int(scroll_y))
+            return
+        if panel == PANEL_INSPECTOR and self._file_editor is not None:
+            self._file_editor_scroll(scroll_y)
             return
         if panel is not None:
             return
@@ -4322,7 +5993,11 @@ class SceneEditor(arcade.Window):
         self._picker = None
 
     def _panel_at(self, x, y):
-        return self.panels.panel_at(x, y)
+        name = self.panels.panel_at(x, y)
+        # Панели в отдельных окнах ОС не перехватывают клики главного окна.
+        if name in self._panel_windows:
+            return None
+        return name
 
     def _in_panel_title(self, name, x, y):
         left, _bottom, right, top = self._panel_rect(name)
@@ -4345,16 +6020,7 @@ class SceneEditor(arcade.Window):
         if button == arcade.MOUSE_BUTTON_LEFT and self._panel_button_hit(
             name, x, y
         ):
-            if self.panels.toggle_dock(name):
-                self.set_status(
-                    f"{self._panel_name(name)} вернулась в док", ok=True
-                )
-            else:
-                self.set_status(
-                    f"{self._panel_name(name)} откреплена — "
-                    "перетащите за заголовок",
-                    ok=True,
-                )
+            self._toggle_panel_dock(name)
             return
 
         if button == arcade.MOUSE_BUTTON_LEFT and self._in_panel_title(
@@ -4374,7 +6040,7 @@ class SceneEditor(arcade.Window):
             if button == arcade.MOUSE_BUTTON_LEFT:
                 self._hierarchy_press(x, y, modifiers)
             return
-        self._inspector_press(x, y, button)
+        self._inspector_press(x, y, button, modifiers)
 
     def _panel_drag_move(self, x, y):
         drag = self._panel_drag
@@ -4388,6 +6054,16 @@ class SceneEditor(arcade.Window):
             drag["moved"] = True
             if self.panels.is_docked(name):
                 self.panels.detach(name)
+                if self._open_panel_window(name):
+                    # Панель уже в отдельном окне ОС; тянуть её дальше
+                    # внутри главного окна не нужно.
+                    self._panel_drag = None
+                    self.set_status(
+                        f"Панель «{self._panel_name(name)}» откреплена "
+                        "в отдельное окно",
+                        ok=True,
+                    )
+                    return
         if self.panels.is_docked(name):
             return
         rect = self._panel_rect(name)
@@ -4419,6 +6095,8 @@ class SceneEditor(arcade.Window):
         self._hier_drop = None
         for row_bottom, row_top, index in self._hier_rows:
             if row_bottom <= y <= row_top:
+                if self._file_editor is not None:
+                    self._close_file_editor()
                 if modifiers & arcade.key.MOD_SHIFT:
                     self.doc.select(index, add=True)
                 else:
@@ -4461,7 +6139,11 @@ class SceneEditor(arcade.Window):
         except ValueError as error:
             self.set_status(str(error), error=True)
 
-    def _inspector_press(self, x, y, button):
+    def _inspector_press(self, x, y, button, modifiers=0):
+        if self._file_editor is not None:
+            if button == arcade.MOUSE_BUTTON_LEFT:
+                self._file_editor_press(x, y, button, modifiers)
+            return
         index = self.doc.selection[-1] if self.doc.selection else None
         if index is None:
             return
@@ -4513,8 +6195,14 @@ class SceneEditor(arcade.Window):
         if self._constructor is not None:
             self._constructor_text(text)
             return
+        if self._online is not None:
+            self._online_text(text)
+            return
         if self._prompt is not None:
             self._prompt["buffer"] += text
+            return
+        if self._file_editor is not None:
+            self._file_editor["buffer"].insert(text)
             return
         if self._edit is not None:
             if self._edit["replace"]:
@@ -4528,8 +6216,29 @@ class SceneEditor(arcade.Window):
             self._ctrl_down = True
             return
 
+        if key == arcade.key.F11:
+            self.action_fullscreen()
+            return
+
         if self._help:
-            self._help = False
+            maximum = self._help_max_scroll()
+            if key in (arcade.key.ESCAPE, arcade.key.F1, arcade.key.SLASH):
+                self._help = False
+            elif key == arcade.key.UP:
+                self._help_scroll = max(0, self._help_scroll - 1)
+            elif key == arcade.key.DOWN:
+                self._help_scroll = min(maximum, self._help_scroll + 1)
+            elif key in (arcade.key.PAGEUP, arcade.key.PAGEDOWN):
+                step = 10
+                direction = -1 if key == arcade.key.PAGEUP else 1
+                self._help_scroll = int(_clamp(
+                    self._help_scroll + direction * step, 0, maximum
+                ))
+            else:
+                self._help = False
+            return
+        if self._online is not None:
+            self._online_key(key, modifiers)
             return
         if self._library_context is not None:
             if key == arcade.key.ESCAPE:
@@ -4555,6 +6264,10 @@ class SceneEditor(arcade.Window):
             return
         if self._edit is not None:
             self._edit_key(key)
+            return
+        if self._file_editor is not None and self._file_editor_key(
+            key, modifiers
+        ):
             return
 
         control = bool(modifiers & arcade.key.MOD_CTRL)
@@ -4601,6 +6314,8 @@ class SceneEditor(arcade.Window):
             self.action_help()
         elif key == arcade.key.F5:
             self.action_test()
+        elif key == arcade.key.F6:
+            self.action_online()
         elif key == arcade.key.F:
             self.fit_view()
         elif key == arcade.key.L:
@@ -5472,6 +7187,152 @@ def _run_self_test(window):
             window._open_document(document)
         window._library_go(original_dir)
 
+    # Онлайн-окно: поля переключаются, текст вводится, запуск валидируется.
+    window._open_online()
+    check(window._online is not None, "окно онлайн не открылось")
+    if window._online is not None:
+        geometry = window._online_geometry()
+        check(len(geometry["fields"]) == 4, "у окна онлайн не 4 поля")
+        window._online_text("12")
+        check(window._online["host"] == "12", "текст не попал в поле хоста")
+        window.on_key_press(arcade.key.TAB, 0)
+        check(window._online["focus"] == 1, "Tab не переключил поле")
+        if window.doc.path is not None:
+            window._online["port"] = "0"
+            window._online_start()
+            check(bool(window._online["error"]), "неверный порт не дал ошибку")
+        window._close_online()
+        check(window._online is None, "окно онлайн не закрылось")
+
+    # Справка: прокрутка не выходит за границы и не перекрывает футер.
+    window.action_help()
+    maximum = window._help_max_scroll()
+    window.on_mouse_scroll(window.width / 2, window.height / 2, 0, -1000)
+    check(window._help_scroll == maximum, "справка не прокрутилась до конца")
+    window.on_mouse_scroll(window.width / 2, window.height / 2, 0, 1000)
+    check(window._help_scroll == 0, "справка не прокрутилась в начало")
+    window._help = False
+
+    # Toolbar укладывается в ширину и не оставляет кнопок за окном.
+    _toolbar_height, rows = window._toolbar_layout()
+    check(bool(rows), "toolbar пуст")
+    for row in rows:
+        used = sum(item[3] for item in row) + 6 * (len(row) - 1)
+        check(used <= window.width, "кнопки toolbar выходят за окно")
+
+    # Сетевые строки инспектора переключаются кликом, без ввода с клавиатуры.
+    for object_index in range(document.object_count()):
+        view = document.view(object_index)
+        scripting = view.get("scripting")
+        network = (
+            scripting.get("network")
+            if isinstance(scripting, dict) else None
+        )
+        if not isinstance(network, dict) or network.get("authority") != "server":
+            continue
+        fields = window._inspector_fields(object_index)
+        row = next(
+            (item for item in fields if item["key"] == "network_replication"),
+            None,
+        )
+        if row is None:
+            continue
+        before = network.get("replication")
+        row["on_pick"]()
+        updated = document.view(object_index).get("scripting", {}).get(
+            "network", {}
+        )
+        check(
+            updated.get("replication") != before,
+            "переключение сетевой оси не изменило значение",
+        )
+        document.undo()
+        break
+
+    # Текстовый предпросмотр в инспекторе: файл читается, клик ставит
+    # курсор, ввод меняет буфер, Ctrl+S пишет файл, Esc закрывает вкладку.
+    temp_dir = Path(tempfile.mkdtemp(prefix="pyengine_editor_"))
+    try:
+        sample = temp_dir / "note.txt"
+        sample.write_text("alpha\nbeta\n", encoding="utf-8")
+        entry = {
+            "name": sample.name,
+            "path": sample.resolve(),
+            "kind": "file",
+            "is_dir": False,
+            "size": sample.stat().st_size,
+        }
+        check(
+            window._open_library_text(entry),
+            "текстовый файл не открылся в инспекторе",
+        )
+        check(window._file_editor is not None, "буфер файла не создан")
+        if window._file_editor is not None:
+            window._draw_file_editor(window._panel_rect(PANEL_INSPECTOR))
+            layout = window._file_editor_layout
+            check(layout is not None, "лейаут текстового файла не построен")
+            if layout is not None:
+                window.on_mouse_press(
+                    layout["text_left"] + 2,
+                    layout["text_top"] - 4,
+                    arcade.MOUSE_BUTTON_LEFT,
+                    0,
+                )
+                check(
+                    window._file_editor["buffer"].cursor == 0,
+                    "клик по тексту не поставил курсор в начало",
+                )
+            window.on_text("ZZ")
+            check(
+                window._file_editor["buffer"].text.startswith("ZZalpha"),
+                "ввод не попал в текстовый буфер",
+            )
+            window.on_key_press(arcade.key.S, arcade.key.MOD_CTRL)
+            check(
+                "ZZalpha" in sample.read_text(encoding="utf-8"),
+                "Ctrl+S не сохранил текстовый файл",
+            )
+            # Ширина панели меняется — каретка должна остаться в той же
+            # колонке, а размер шрифта — уменьшаться по Ctrl+−.
+            buffer = window._file_editor["buffer"]
+            buffer.set_cursor(0)
+            panel = window._panel_rect(PANEL_INSPECTOR)
+            window._draw_file_editor(
+                (panel[0], panel[1], panel[2] - 90, panel[3])
+            )
+            narrow = window._file_editor_layout
+            check(narrow is not None, "лейаут после смены ширины не построен")
+            if narrow is not None:
+                click_x = narrow["text_left"] + narrow["char_w"] * 2
+                click_y = narrow["text_top"] - narrow["line_h"] / 2
+                window.on_mouse_press(
+                    click_x, click_y, arcade.MOUSE_BUTTON_LEFT, 0
+                )
+                window.on_mouse_release(
+                    click_x, click_y, arcade.MOUSE_BUTTON_LEFT, 0
+                )
+                check(
+                    buffer.cursor == 2,
+                    "после изменения ширины клик попал не в ту колонку",
+                )
+            before_char = narrow["char_w"] if narrow else 0
+            window.on_key_press(arcade.key.MINUS, arcade.key.MOD_CTRL)
+            window._draw_file_editor(window._panel_rect(PANEL_INSPECTOR))
+            shrunk = window._file_editor_layout
+            check(
+                shrunk is not None
+                and shrunk["char_w"] < before_char,
+                "Ctrl+− не уменьшил шрифт",
+            )
+            window._file_editor_set_font_size(EDITOR_FONT_SIZE)
+            window.on_key_press(arcade.key.ESCAPE, 0)
+            check(
+                window._file_editor is None,
+                "Esc не закрыл текстовый файл",
+            )
+    finally:
+        shutil.rmtree(temp_dir, True)
+
     return problems
 
 
@@ -5497,7 +7358,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    window = SceneEditor(args.scene)
+    window = SceneEditor(
+        args.scene,
+        recover=not (args.smoke or args.screenshot or args.self_test),
+    )
     window._screenshot_path = args.screenshot
     window._exit_after_draw = bool(args.smoke or args.screenshot)
     window._self_test = args.self_test

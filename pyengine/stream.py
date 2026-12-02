@@ -41,12 +41,14 @@ from .triggers import (
     convex_polygon_contains_point,
 )
 
+from net.directives import is_camera_object
+
 from radon.visitors import ComplexityVisitor
 
 
 # Выбор сцены, загружаемой при старте движка. Переопределить для одного
 # запуска: PYENGINE_SCENE=stress_motion.json (файл лежит в access/scenes).
-SCENE_FILE = os.environ.get("PYENGINE_SCENE") or "scene1.json"
+SCENE_FILE = os.environ.get("PYENGINE_SCENE") or "pin-pong.json"
 
 # Сколько ждать подтверждения остановки скриптов перед сменой сцены. Рабочие
 # процессы обрабатывают ``shutdown_all`` на ближайшем проходе (обычно 10 мс),
@@ -744,9 +746,15 @@ class Stream:
                     if not isinstance(network, dict):
                         continue
                     components = dict_data.get("_components") or ()
+                    identity = dict_data.get("id")
+                    object_type = (
+                        identity.get("type")
+                        if isinstance(identity, dict) else None
+                    ) or dict_data.get("object_type") or ""
                     objects.append({
                         "render_id": int(record["_render_id"]),
                         "network": dict(network),
+                        "type": str(object_type),
                         # В headless-режиме рендерера нет, поэтому ``_is_render``
                         # остаётся False. Наличие визуального компонента —
                         # единственный надёжный признак объекта мира.
@@ -1802,6 +1810,13 @@ class Stream:
         if net_role == "solo":
             return True
 
+        # Камера — часть конкретного окна.  Даже если в старой сцене у неё
+        # остались сетевые роли, клиент обязан исполнять её скрипт локально,
+        # а сервер — не исполнять вовсе.  Иначе камера либо «съезжает» от
+        # серверных снапшотов, либо не двигается совсем.
+        if is_camera_object(script_data):
+            return net_role == "client"
+
         network = self.__script_network_role(script_data)
         if net_role == "server":
             return network is not None and network.networked
@@ -1920,6 +1935,13 @@ class Stream:
             ("x", "y", "sim_time", "tick", "rotation", "scale", "alpha", "sprite", "layer"),
         )
 
+        # Рендереру нужно знать, действительно ли этот клиент предсказывает
+        # объект.  Ориентироваться только на owner_render_id нельзя: без
+        # prediction скрипт на клиенте не исполняется, и снапшоты обязаны
+        # двигать объект.  Иначе собственная платформа замирает.
+        network_role = self.__script_network_role(dict_data)
+        predict = bool(network_role is not None and network_role.predict)
+
         self.render_in_stream.put({
             "command": "add",
             "render_id": render_id,
@@ -1941,6 +1963,7 @@ class Stream:
             "identity": dict(identity),
             "scripts": scripts,
             "collider": collider,
+            "predict": predict,
         })
 
     def __remove(self, data):

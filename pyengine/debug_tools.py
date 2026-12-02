@@ -231,6 +231,58 @@ def build_debug_command(scene_path, python_executable=None):
     ]
 
 
+def _network_int(value, label, low, high):
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}: нужно целое число") from None
+    if not low <= number <= high:
+        raise ValueError(f"{label}: допустимо от {low} до {high}")
+    return number
+
+
+def build_network_command(
+    scene_path,
+    mode,
+    *,
+    host="127.0.0.1",
+    port=7777,
+    player_name="player",
+    max_players=8,
+    python_executable=None,
+):
+    """Собирает команду запуска сцены в режиме ``host`` или ``join``.
+
+    Редактор использует эту же команду, поэтому проверки порта, числа
+    игроков и имени живут здесь и покрываются обычными юнит-тестами.
+    """
+
+    normalized_mode = str(mode or "").strip().lower()
+    if normalized_mode not in ("host", "join"):
+        raise ValueError("Режим сети: допустимо host или join")
+    path = Path(scene_path)
+    if not path.is_absolute():
+        path = path.resolve()
+    executable = str(python_executable or sys.executable)
+    render_script = Path(__file__).resolve().parent.parent / "render.py"
+    port = _network_int(port, "Порт", 1, 65535)
+    max_players = _network_int(max_players, "Игроки", 1, 64)
+    host = str(host or "").strip() or "127.0.0.1"
+    name = str(player_name or "").strip() or "player"
+    return [
+        executable,
+        str(render_script),
+        "--mode", normalized_mode,
+        "--scene", str(path),
+        "--host", host,
+        "--port", str(port),
+        "--name", name,
+        "--max-players", str(max_players),
+        "--debug",
+        "--no-console",
+    ]
+
+
 def format_response(kind, payload, detail=None):
     """Форматирует ответ ``Stream`` для журнала мини-консоли."""
 

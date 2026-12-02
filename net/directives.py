@@ -156,3 +156,58 @@ def role_from_object(data: dict) -> NetworkRole:
     if network is None:
         return NetworkRole()
     return parse_network_directives(network)
+
+
+def object_type_name(data) -> str:
+    """Возвращает тип объекта из записи сцены или ``net_objects``.
+
+    Сцена хранит тип в ``id.type`` / ``object_type``, а сетевой протокол
+    добавляет плоское поле ``type``.  Функция понимает все три варианта.
+    """
+
+    if not isinstance(data, dict):
+        return ""
+    identity = data.get("id")
+    if isinstance(identity, dict):
+        identity_type = identity.get("type")
+        if identity_type:
+            return str(identity_type).strip().lower()
+    for key in ("object_type", "type"):
+        value = data.get(key)
+        if value:
+            return str(value).strip().lower()
+    return ""
+
+
+def is_camera_object(data) -> bool:
+    """Камера — всегда локальный объект и не участвует в сети.
+
+    Проверка нужна и серверу (камера не должна занимать owner-слот или
+    попадать в снапшоты), и клиенту (скрипт камеры должен исполняться
+    локально даже при ошибочно заданных сетевых ролях).
+    """
+
+    return object_type_name(data) == "camera"
+
+
+def network_slot_ids(objects):
+    """Делит объекты на owner-слоты и реплицируемые ``render_id``.
+
+    Камеры исключаются из обеих групп: их положение и масштаб относятся к
+    конкретному окну игрока, а не к общей симуляции.  Возвращает пару
+    ``(owners, replicated)`` в порядке ``render_id``.
+    """
+
+    owners = []
+    replicated = []
+    for item in objects:
+        if not isinstance(item, dict) or not item.get("has_visual"):
+            continue
+        if is_camera_object(item):
+            continue
+        role = parse_network_directives(item.get("network"))
+        if role.owner:
+            owners.append(int(item["render_id"]))
+        if role.replicated:
+            replicated.append(int(item["render_id"]))
+    return owners, replicated

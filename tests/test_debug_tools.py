@@ -5,6 +5,7 @@ from pathlib import Path
 from pyengine.debug_tools import (
     DebugConsole,
     build_debug_command,
+    build_network_command,
     console_panel_rect,
     format_response,
     parse_command,
@@ -189,6 +190,53 @@ class BuildDebugCommandTests(unittest.TestCase):
     def test_default_python_is_current_interpreter(self):
         command = build_debug_command("access/scenes/scene1.json")
         self.assertEqual(command[0], sys.executable)
+
+
+class BuildNetworkCommandTests(unittest.TestCase):
+    def test_host_command_contains_network_fields(self):
+        command = build_network_command(
+            "access/scenes/scene1.json",
+            "host",
+            host="0.0.0.0",
+            port=9000,
+            player_name="алёша",
+            max_players=4,
+            python_executable="python.exe",
+        )
+        self.assertEqual(command[0], "python.exe")
+        self.assertTrue(command[1].endswith("render.py"))
+        self.assertEqual(command[command.index("--mode") + 1], "host")
+        self.assertEqual(command[command.index("--host") + 1], "0.0.0.0")
+        self.assertEqual(command[command.index("--port") + 1], "9000")
+        self.assertEqual(command[command.index("--name") + 1], "алёша")
+        self.assertEqual(
+            command[command.index("--max-players") + 1], "4"
+        )
+        scene = command[command.index("--scene") + 1]
+        self.assertTrue(Path(scene).is_absolute())
+        self.assertIn("--debug", command)
+        self.assertIn("--no-console", command)
+
+    def test_join_mode_and_defaults(self):
+        command = build_network_command("access/scenes/scene1.json", "JOIN")
+        self.assertEqual(command[command.index("--mode") + 1], "join")
+        self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(command[command.index("--port") + 1], "7777")
+        self.assertEqual(command[command.index("--name") + 1], "player")
+        self.assertEqual(command[command.index("--max-players") + 1], "8")
+
+    def test_rejects_invalid_mode_port_and_players(self):
+        for mode in ("solo", "", "server"):
+            with self.assertRaises(ValueError):
+                build_network_command("scene.json", mode)
+        for port in (0, 65536, "abc"):
+            with self.assertRaises(ValueError):
+                build_network_command("scene.json", "host", port=port)
+        for players in (0, 65, "many"):
+            with self.assertRaises(ValueError):
+                build_network_command(
+                    "scene.json", "host", max_players=players
+                )
 
 
 class FormatResponseTests(unittest.TestCase):

@@ -6,7 +6,6 @@ from math import cos, sin
 class test(script):
 
 
-    
 
     def start(self):
         visual = self.GameObject.Visual
@@ -21,7 +20,7 @@ class test(script):
 
     def fixed_update(self):
         visual = self.GameObject.Visual
-        if visual is None:
+        if visual is None:     
             return
 
         angle = float(self.phase) + float(self.GlobalTime) * float(self.speed)

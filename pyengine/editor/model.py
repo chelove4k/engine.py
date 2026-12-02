@@ -16,8 +16,10 @@ import ast
 import copy
 import json
 import math
+import os
 import re
 import shutil
+import time
 import unicodedata
 from pathlib import Path
 
@@ -44,6 +46,184 @@ DEFAULT_HALF_SIZE = 16.0
 IMAGE_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
 })
+# Файлы, которые редактор показывает как текст.  Список намеренно явный:
+# так бинарные ассеты не пытаются открыться в текстовом редакторе.
+TEXT_EXTENSIONS = frozenset({
+    ".py", ".json", ".md", ".txt", ".cfg", ".ini", ".toml", ".yaml",
+    ".yml", ".csv", ".xml", ".html", ".css", ".js", ".ts", ".glsl",
+    ".frag", ".vert", ".shader",
+})
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+
+
+class EditorTextBuffer:
+    """Текстовый буфер инспектора с курсором, выделением и undo.
+
+    Класс не зависит от Arcade: его можно проверять юнит-тестами.  Индекс
+    курсора — смещение в ``text``; ``anchor`` — второй конец выделения.
+    Переводы строк нормализуются к ``\\n``, поэтому геометрия и сохранение
+    не зависят от платформы.
+    """
+
+    def __init__(self, text=""):
+        self.text = _normalize_newlines(str(text))
+        self.cursor = len(self.text)
+        self.anchor = self.cursor
+        self._undo: list[tuple[str, int, int]] = []
+        self._redo: list[tuple[str, int, int]] = []
+
+    # -- выделение и позиция ---------------------------------------------
+
+    @property
+    def has_selection(self) -> bool:
+        return self.cursor != self.anchor
+
+    def selection_bounds(self) -> tuple[int, int]:
+        if self.cursor <= self.anchor:
+            return self.cursor, self.anchor
+        return self.anchor, self.cursor
+
+    def selected_text(self) -> str:
+        start, end = self.selection_bounds()
+        return self.text[start:end]
+
+    def line_starts(self) -> list[int]:
+        starts = [0]
+        for index, char in enumerate(self.text):
+            if char == "\n":
+                starts.append(index + 1)
+        return starts
+
+    def line_col(self, index=None) -> tuple[int, int]:
+        if index is None:
+            index = self.cursor
+        index = max(0, min(len(self.text), int(index)))
+        line = self.text.count("\n", 0, index)
+        last_newline = self.text.rfind("\n", 0, index)
+        return line, index - (last_newline + 1)
+
+    def index_at(self, line, column) -> int:
+        starts = self.line_starts()
+        line = max(0, min(len(starts) - 1, int(line)))
+        start = starts[line]
+        if line + 1 < len(starts):
+            end = starts[line + 1] - 1  # без символа перевода строки
+        else:
+            end = len(self.text)
+        column = max(0, int(column))
+        return start + min(column, end - start)
+
+    def set_cursor(self, index, *, extend=False):
+        index = max(0, min(len(self.text), int(index)))
+        self.cursor = index
+        if not extend:
+            self.anchor = index
+
+    def select_all(self):
+        self.anchor = 0
+        self.cursor = len(self.text)
+
+    # -- правки -----------------------------------------------------------
+
+    def _snapshot(self):
+        state = (self.text, self.cursor, self.anchor)
+        if self._undo and self._undo[-1] == state:
+            return
+        self._undo.append(state)
+        if len(self._undo) > MAX_UNDO:
+            self._undo.pop(0)
+        self._redo.clear()
+
+    def _replace_selection(self, value):
+        start, end = self.selection_bounds()
+        self.text = self.text[:start] + value + self.text[end:]
+        self.cursor = start + len(value)
+        self.anchor = self.cursor
+
+    def insert(self, value):
+        value = _normalize_newlines(str(value))
+        if not value:
+            return
+        self._snapshot()
+        self._replace_selection(value)
+
+    def backspace(self) -> bool:
+        start, end = self.selection_bounds()
+        if start != end:
+            self._snapshot()
+            self.text = self.text[:start] + self.text[end:]
+            self.cursor = self.anchor = start
+            return True
+        if self.cursor <= 0:
+            return False
+        self._snapshot()
+        self.text = self.text[: self.cursor - 1] + self.text[self.cursor :]
+        self.cursor = self.anchor = self.cursor - 1
+        return True
+
+    def delete(self) -> bool:
+        start, end = self.selection_bounds()
+        if start != end:
+            self._snapshot()
+            self.text = self.text[:start] + self.text[end:]
+            self.cursor = self.anchor = start
+            return True
+        if self.cursor >= len(self.text):
+            return False
+        self._snapshot()
+        self.text = self.text[: self.cursor] + self.text[self.cursor + 1 :]
+        self.anchor = self.cursor
+        return True
+
+    # -- навигация --------------------------------------------------------
+
+    def move(self, delta, *, extend=False):
+        self.set_cursor(self.cursor + int(delta), extend=extend)
+
+    def move_line(self, direction, *, extend=False):
+        line, column = self.line_col()
+        starts = self.line_starts()
+        target_line = max(0, min(len(starts) - 1, line + int(direction)))
+        self.set_cursor(self.index_at(target_line, column), extend=extend)
+
+    def move_home(self, *, extend=False):
+        line, _column = self.line_col()
+        start = self.line_starts()[line]
+        self.set_cursor(start, extend=extend)
+
+    def move_end(self, *, extend=False):
+        line, _column = self.line_col()
+        starts = self.line_starts()
+        end = (
+            starts[line + 1] - 1
+            if line + 1 < len(starts)
+            else len(self.text)
+        )
+        self.set_cursor(end, extend=extend)
+
+    def move_document_start(self, *, extend=False):
+        self.set_cursor(0, extend=extend)
+
+    def move_document_end(self, *, extend=False):
+        self.set_cursor(len(self.text), extend=extend)
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        self._redo.append((self.text, self.cursor, self.anchor))
+        self.text, self.cursor, self.anchor = self._undo.pop()
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo:
+            return False
+        self._undo.append((self.text, self.cursor, self.anchor))
+        self.text, self.cursor, self.anchor = self._redo.pop()
+        return True
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 # Порядок, в котором типы объектов предлагаются в редакторе.
 OBJECT_TYPES = (
@@ -2001,6 +2181,176 @@ class EditorDocument:
         self.dirty = False
         self.revision += 1
         return target
+
+
+# -- восстановление несохранённой сессии ----------------------------------
+#
+# Если пользователь закрыл редактор без сохранения, правки не должны
+# потеряться и при этом не должны попасть в сцену/префаб.  Поэтому снимок
+# пишется в отдельный файл в пользовательском кэше, а при следующем запуске
+# восстанавливается как «черновик»: документ снова помечен изменённым, и
+# Ctrl+S сохранит его уже в настоящий файл.
+
+RECOVERY_VERSION = 1
+RECOVERY_DIR_ENV = "PYENGINE_RECOVERY_DIR"
+
+
+def recovery_directory() -> Path:
+    """Каталог для снимков несохранённой сессии."""
+
+    override = os.environ.get(RECOVERY_DIR_ENV)
+    if override:
+        return Path(override).expanduser().resolve()
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+    if base:
+        return (Path(base) / "pyengine" / "editor-recovery").resolve()
+    return (Path.home() / ".cache" / "pyengine" / "editor-recovery").resolve()
+
+
+def recovery_path() -> Path:
+    return recovery_directory() / "session.json"
+
+
+def build_recovery(document, *, files=(), active_file=None, camera=None) -> dict:
+    """Собирает JSON-снимок документа и несохранённых текстовых буферов."""
+
+    file_rows = []
+    for state in files:
+        buffer = state.get("buffer")
+        if buffer is None:
+            continue
+        text = buffer.text
+        if text == state.get("saved"):
+            continue
+        file_rows.append({
+            "path": project_relative(state["path"]),
+            "text": text,
+            "saved": state.get("saved", ""),
+            "newline": state.get("newline", "\n"),
+            "cursor": int(buffer.cursor),
+            "scroll_x": int(state.get("scroll_x", 0)),
+            "scroll_y": int(state.get("scroll_y", 0)),
+        })
+
+    return {
+        "version": RECOVERY_VERSION,
+        "saved_at": time.time(),
+        "scene": {
+            "path": (
+                project_relative(document.path)
+                if document.path is not None else None
+            ),
+            "kind": document.kind,
+            "data": copy.deepcopy(document.data),
+            "selection": list(document.selection),
+            "dirty": bool(document.dirty),
+        },
+        "files": file_rows,
+        "active_file": (
+            project_relative(active_file) if active_file is not None else None
+        ),
+        "camera": dict(camera) if camera else None,
+    }
+
+
+def write_recovery(payload, path=None) -> Path:
+    """Атомарно записывает снимок, чтобы падение не оставило половину JSON."""
+
+    target = Path(path) if path is not None else recovery_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    temporary.replace(target)
+    return target
+
+
+def read_recovery(path=None):
+    """Читает снимок; повреждённый или чужой формат считается отсутствующим."""
+
+    target = Path(path) if path is not None else recovery_path()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("version") != RECOVERY_VERSION:
+        return None
+    if not isinstance(raw.get("scene"), dict):
+        return None
+    return raw
+
+
+def clear_recovery(path=None) -> None:
+    target = Path(path) if path is not None else recovery_path()
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def recovery_scene_matches(payload, scene_path) -> bool:
+    """Относится ли снимок к открываемой сейчас сцене."""
+
+    stored = (payload.get("scene") or {}).get("path")
+    if stored in (None, ""):
+        return scene_path is None
+    if scene_path is None:
+        return False
+    try:
+        return resolve_project_path(stored) == resolve_project_path(scene_path)
+    except (OSError, ValueError):
+        return False
+
+
+def recovery_document(payload) -> EditorDocument:
+    """Возвращает документ из снимка, помеченный как несохранённый."""
+
+    scene = payload["scene"]
+    stored_path = scene.get("path")
+    path = resolve_project_path(stored_path) if stored_path else None
+    document = EditorDocument(
+        path, copy.deepcopy(scene.get("data")), kind=scene.get("kind")
+    )
+    try:
+        document.selection = [
+            int(index) for index in scene.get("selection", [])
+        ]
+    except (TypeError, ValueError):
+        document.selection = []
+    document.dirty = bool(scene.get("dirty", True))
+    document.revision += 1
+    document.structural_revision += 1
+    return document
+
+
+def recovery_file_states(payload) -> dict:
+    """Восстанавливает кэш текстовых файлов; ключ — абсолютный ``Path``."""
+
+    states = {}
+    for row in payload.get("files", []) or []:
+        if not isinstance(row, dict) or "path" not in row:
+            continue
+        try:
+            path = resolve_project_path(row["path"])
+            text = str(row.get("text", ""))
+            buffer = EditorTextBuffer(text)
+            buffer.set_cursor(int(row.get("cursor", len(text))))
+            states[path] = {
+                "path": path,
+                "buffer": buffer,
+                "saved": str(row.get("saved", "")),
+                "newline": "\r\n" if row.get("newline") == "\r\n" else "\n",
+                "scroll_y": int(row.get("scroll_y", 0)),
+                "scroll_x": int(row.get("scroll_x", 0)),
+            }
+        except (OSError, TypeError, ValueError):
+            continue
+    return states
 
 
 # -- раскладка панелей ----------------------------------------------------

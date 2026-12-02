@@ -33,7 +33,9 @@ class ServerSimulation:
 
     # -- игроки -----------------------------------------------------------
 
-    def join(self, client_id: int, render_id: int) -> FrameInputSource:
+    def join(
+        self, client_id: int, render_id: int | None
+    ) -> FrameInputSource:
         client_id = int(client_id)
         source = self.sources.get(client_id)
         if source is None:
@@ -43,7 +45,9 @@ class ServerSimulation:
                 repeat_ticks=self.repeat_ticks,
             )
             self.sources[client_id] = source
-        if render_id:
+        # ``0`` — валидный первый owner-слот.  ``None`` означает, что слот
+        # наблюдателю не выдан.
+        if render_id is not None:
             self.bindings[int(render_id)] = client_id
         return source
 

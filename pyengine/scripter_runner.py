@@ -735,9 +735,15 @@ class scripter_runner:
                 "repeat_ticks": getattr(self, "_net_repeat_ticks", 0),
             })
         elif command == "net_join":
+            render_id = int(data.get("render_id", 0) or 0)
+            has_owner = data.get("has_owner")
+            if has_owner is None:
+                # Старые сообщения не знали про слот 0: считаем его пустым.
+                has_owner = bool(render_id)
             self.__join_net(
                 int(data.get("client_id", 0)),
-                int(data.get("render_id", 0) or 0),
+                render_id,
+                bool(has_owner),
             )
         elif command == "set_net_owner":
             self.__set_net_owner(data.get("owner_render_id", 0))
@@ -828,11 +834,13 @@ class scripter_runner:
             if source is not None:
                 instance.bind_input(source)
 
-    def __join_net(self, client_id, render_id):
+    def __join_net(self, client_id, render_id, has_owner=True):
         if self.net is None:
             return
-        source = self.net.join(client_id, render_id)
-        if not render_id:
+        source = self.net.join(
+            client_id, render_id if has_owner else None
+        )
+        if not has_owner:
             return
         for instance, _complexity, _path in self._scripts.values():
             if getattr(instance.GameObject, "_render_id", 0) == render_id:

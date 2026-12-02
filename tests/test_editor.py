@@ -7,6 +7,14 @@ from pathlib import Path
 from pyengine.editor.model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
+    RECOVERY_VERSION,
+    build_recovery,
+    clear_recovery,
+    read_recovery,
+    recovery_document,
+    recovery_file_states,
+    recovery_scene_matches,
+    write_recovery,
     MIN_VIEWPORT_WIDTH,
     PANEL_HIERARCHY,
     PANEL_INSPECTOR,
@@ -15,6 +23,7 @@ from pyengine.editor.model import (
     PANEL_RIGHT,
     PanelLayout,
     EditorDocument,
+    EditorTextBuffer,
     component_defaults,
     component_defaults_from_path,
     component_template,
@@ -1512,3 +1521,160 @@ class PanelLayoutTests(unittest.TestCase):
         _left, _bottom, right, top = self.layout.float_rect(PANEL_INSPECTOR)
         self.assertLessEqual(top, 600 - 46)
         self.assertGreaterEqual(right, 64.0)
+
+
+class EditorTextBufferTests(unittest.TestCase):
+    def test_newlines_are_normalized(self):
+        buffer = EditorTextBuffer("one\r\ntwo\rthree")
+        self.assertEqual(buffer.text, "one\ntwo\nthree")
+
+    def test_cursor_position_and_index_round_trip(self):
+        buffer = EditorTextBuffer("abc\ndef\n")
+        buffer.set_cursor(buffer.index_at(1, 2))
+        self.assertEqual(buffer.line_col(), (1, 2))
+        self.assertEqual(buffer.index_at(0, 99), 3)
+
+    def test_insert_replaces_selection_and_returns_cursor(self):
+        buffer = EditorTextBuffer("hello world")
+        buffer.set_cursor(0)
+        buffer.set_cursor(5, extend=True)
+        buffer.insert("bye")
+        self.assertEqual(buffer.text, "bye world")
+        self.assertEqual(buffer.cursor, 3)
+        self.assertFalse(buffer.has_selection)
+
+    def test_backspace_and_delete(self):
+        buffer = EditorTextBuffer("abc")
+        buffer.set_cursor(1)
+        self.assertTrue(buffer.backspace())
+        self.assertEqual(buffer.text, "bc")
+        self.assertTrue(buffer.delete())
+        self.assertEqual(buffer.text, "c")
+
+    def test_undo_and_redo_restore_text_and_cursor(self):
+        buffer = EditorTextBuffer("ab")
+        buffer.insert("X")
+        self.assertEqual(buffer.text, "abX")
+        self.assertTrue(buffer.undo())
+        self.assertEqual(buffer.text, "ab")
+        self.assertEqual(buffer.cursor, 2)
+        self.assertTrue(buffer.redo())
+        self.assertEqual(buffer.text, "abX")
+
+    def test_select_all_and_typing_replaces_everything(self):
+        buffer = EditorTextBuffer("old")
+        buffer.select_all()
+        buffer.insert("new")
+        self.assertEqual(buffer.text, "new")
+
+    def test_line_navigation_keeps_column(self):
+        buffer = EditorTextBuffer("abcd\nef\n")
+        buffer.set_cursor(2)
+        buffer.move_line(1)
+        self.assertEqual(buffer.line_col(), (1, 2))
+        buffer.move_end()
+        self.assertEqual(buffer.line_col(), (1, 2))
+        buffer.move_home()
+        self.assertEqual(buffer.line_col(), (1, 0))
+
+    def test_document_start_and_end(self):
+        buffer = EditorTextBuffer("abc")
+        buffer.move_document_start()
+        self.assertEqual(buffer.cursor, 0)
+        buffer.move_document_end(extend=True)
+        self.assertEqual(buffer.cursor, 3)
+        self.assertTrue(buffer.has_selection)
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="recovery_test_"))
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        self.target = self.temp_dir / "session.json"
+
+    def _document(self, path, data):
+        document = EditorDocument(path, data)
+        document.dirty = True
+        document.selection = [0]
+        return document
+
+    def test_round_trip_keeps_scene_changes_without_touching_file(self):
+        source = self.temp_dir / "scene.json"
+        original = [{"id": {"name": "old"}}]
+        changed = [{"id": {"name": "new"}}]
+        source.write_text(json.dumps(original), encoding="utf-8")
+        document = self._document(source, changed)
+
+        payload = build_recovery(document)
+        write_recovery(payload, self.target)
+        loaded = read_recovery(self.target)
+
+        self.assertEqual(loaded["version"], RECOVERY_VERSION)
+        self.assertTrue(recovery_scene_matches(loaded, source))
+        self.assertEqual(
+            json.loads(source.read_text(encoding="utf-8")), original
+        )
+
+        restored = recovery_document(loaded)
+        self.assertEqual(restored.data, changed)
+        self.assertTrue(restored.dirty)
+        self.assertEqual(restored.selection, [0])
+
+    def test_recovery_does_not_match_another_scene(self):
+        first = self.temp_dir / "first.json"
+        second = self.temp_dir / "second.json"
+        first.write_text("[]", encoding="utf-8")
+        second.write_text("[]", encoding="utf-8")
+        payload = build_recovery(self._document(first, [{"id": {"name": "a"}}]))
+
+        self.assertTrue(recovery_scene_matches(payload, first))
+        self.assertFalse(recovery_scene_matches(payload, second))
+
+    def test_dirty_text_buffers_are_restored(self):
+        source = self.temp_dir / "script.py"
+        source.write_text("value = 1\n", encoding="utf-8")
+        buffer = EditorTextBuffer("value = 2\n")
+        buffer.set_cursor(5)
+        state = {
+            "path": source,
+            "buffer": buffer,
+            "saved": "value = 1\n",
+            "newline": "\r\n",
+            "scroll_x": 3,
+            "scroll_y": 7,
+        }
+        payload = build_recovery(
+            self._document(None, []), files=[state], active_file=source
+        )
+
+        self.assertEqual(len(payload["files"]), 1)
+        restored = recovery_file_states(payload)
+        self.assertIn(source, restored)
+        restored_state = restored[source]
+        self.assertEqual(restored_state["buffer"].text, "value = 2\n")
+        self.assertEqual(restored_state["buffer"].cursor, 5)
+        self.assertEqual(restored_state["saved"], "value = 1\n")
+        self.assertEqual(restored_state["newline"], "\r\n")
+        self.assertEqual(restored_state["scroll_y"], 7)
+        self.assertEqual(payload["active_file"], str(source.resolve()))
+
+    def test_saved_text_buffer_is_not_stored(self):
+        source = self.temp_dir / "script.py"
+        source.write_text("value = 1\n", encoding="utf-8")
+        state = {
+            "path": source,
+            "buffer": EditorTextBuffer("value = 1\n"),
+            "saved": "value = 1\n",
+            "newline": "\n",
+            "scroll_x": 0,
+            "scroll_y": 0,
+        }
+        payload = build_recovery(self._document(None, []), files=[state])
+        self.assertEqual(payload["files"], [])
+
+    def test_clear_and_missing_recovery_are_safe(self):
+        write_recovery(build_recovery(self._document(None, [])), self.target)
+        self.assertIsNotNone(read_recovery(self.target))
+        clear_recovery(self.target)
+        self.assertIsNone(read_recovery(self.target))
+        clear_recovery(self.target)

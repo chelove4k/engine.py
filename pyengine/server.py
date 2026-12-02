@@ -49,7 +49,7 @@ from net.config import (
     INPUT_REPEAT_TICKS,
     AnticheatPolicy,
 )
-from net.directives import parse_network_directives
+from net.directives import network_slot_ids
 from net.engine_world import EngineWorld
 from net.hashes import compute_hashes, scene_file_path
 
@@ -174,7 +174,7 @@ class Runtime:
         # клиентам через GameServer.broadcast_event.
         self.net_script_events = multiprocessing.Queue()
 
-        scene = scene_file or os.environ.get("PYENGINE_SCENE") or "scene1.json"
+        scene = scene_file or os.environ.get("PYENGINE_SCENE") or "pin-pong.json"
         self.scene_file = scene
         os.environ["PYENGINE_SCENE"] = scene
         from . import stream
@@ -330,16 +330,7 @@ class SceneController:
                 self.server.cancel_scene_switch()
                 return False, f"не удалось прочитать сетевые роли: {error}"
 
-            owners: list[int] = []
-            replicated: list[int] = []
-            for item in objects:
-                if not isinstance(item, dict) or not item.get("has_visual"):
-                    continue
-                role = parse_network_directives(item.get("network"))
-                if role.owner:
-                    owners.append(int(item["render_id"]))
-                if role.replicated:
-                    replicated.append(int(item["render_id"]))
+            owners, replicated = network_slot_ids(objects)
 
             scene = str(reply.get("scene") or self.runtime.scene_file)
             try:
@@ -732,16 +723,7 @@ def main(argv=None) -> int:
         runtime.start()
         objects = _wait_scene(runtime)
 
-        owners = []
-        replicated = []
-        for item in objects:
-            role = parse_network_directives(item.get("network"))
-            if not item.get("has_visual", False):
-                continue
-            if role.owner:
-                owners.append(int(item["render_id"]))
-            if role.replicated:
-                replicated.append(int(item["render_id"]))
+        owners, replicated = network_slot_ids(objects)
 
         executed_tick = runtime.executed_tick
         world = EngineWorld(
