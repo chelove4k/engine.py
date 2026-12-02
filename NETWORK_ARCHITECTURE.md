@@ -743,19 +743,19 @@ engine.py/
     script_api.py      # ScriptNet: скриптовый self.Net и send_event
   server_main.py       # python server_main.py --port 7777 --scene arena.json
   client_main.py       # python client_main.py --host 127.0.0.1 --port 7777
-  stream.py            # + net-команды, тик сервера, сбор снапшотов
-  scripter_runner.py   # + input_source, ScriptNet, строгий тик
-  pyengine.py          # + self.Net/self.Audio, потиковый ввод, директивы network
-  render.py            # + режим join: снапшоты, коррекции, EVENT и звук
-  audio.py             # AudioManager (рендер) и ScriptAudio (события audio.*)
-  config.py            # без изменений (сетевые константы — в net/config.py)
+  pyengine/stream.py   # + net-команды, тик сервера, сбор снапшотов
+  pyengine/scripter_runner.py  # + input_source, ScriptNet, строгий тик
+  pyengine/api.py      # + self.Net/self.Audio, потиковый ввод, директивы network
+  pyengine/render.py   # + режим join: снапшоты, коррекции, EVENT и звук
+  pyengine/audio.py    # AudioManager (рендер) и ScriptAudio (события audio.*)
+  pyengine/config.py   # без изменений (сетевые константы — в net/config.py)
 ```
 
 ---
 
 ## 11. Изменения в существующих файлах (точечно)
 
-**`pyengine.py`**
+**`pyengine/api.py`**
 * `script.step`: обновление `__pressed_keys`/mouse из `input_source` на каждый
   `fixed_update` (по `_simulation_tick`).
 * `script.__init__`: принимает `net_api`; `self.Net` — фасад `ScriptNet`,
@@ -773,7 +773,7 @@ engine.py/
   (`_script__wants_net_events`).
 * `Keyboard`/`Mouse`: чтение через `InputSource`, публичный API не меняется.
 
-**`stream.py`**
+**`pyengine/stream.py`**
 * Новые команды очереди: `net_input` (пакет ввода игрока), `net_join`,
   `net_leave`, `net_scene_reset`, `net_stats`, `trigger_tick`,
   `dispatch_event`, `player_event`.
@@ -791,7 +791,7 @@ engine.py/
 * `__register_one`/`__remove` ведут реестр `_triggers`; `trigger_tick`
   запускает `__evaluate_triggers()` и рассылку `trigger_events`.
 
-**`scripter_runner.py`**
+**`pyengine/scripter_runner.py`**
 * Передача `input_source` в конструктор скрипта.
 * Флаг `strict_tick=True` для сервера: один тик на проход.
 * `__step_net` после прохода скриптов раздаёт клики через
@@ -822,7 +822,7 @@ engine.py/
   `net_scene_reset` очищает их трекинг без `remove()`.
 * `send_event_to` на сервере кладёт в `net_script_events` поле `target`.
 
-**`render.py`**
+**`pyengine/render.py`**
 * `Game.__init__` дополнительно принимает `net_client`, `net_owner_render_id`.
 * При отрисовке: `position = interp(snapshot) + decay(correction)` для
   owner-объекта; удалённые объекты берут позицию только из снапшотов.
@@ -849,7 +849,7 @@ engine.py/
   рендерер отправляет в `main_in_stream` командой `dispatch_event`, чтобы они
   дошли до `on_event` скриптов через `Stream`.
 
-**`scene.py`**
+**`pyengine/scene.py`**
 * Валидация `scripting.network` как объекта осей; неизвестные оси/значения и
   недопустимые комбинации — ошибка загрузки.
 * Валидация `trigger`, `trigger_object` и зарезервированных имён

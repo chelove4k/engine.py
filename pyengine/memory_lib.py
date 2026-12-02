@@ -2,7 +2,7 @@ import multiprocessing
 from multiprocessing import shared_memory
 import struct
 
-from config import MAX_CACHE_STRING_BYTES
+from .config import MAX_CACHE_STRING_BYTES
 
 
 class ValueCache:

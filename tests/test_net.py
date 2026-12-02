@@ -2084,7 +2084,7 @@ class SceneControllerTests(unittest.TestCase):
         import json
         import tempfile
         from net.hashes import compute_hashes
-        from server_main import SceneController
+        from pyengine.server import SceneController
 
         handle = tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False, encoding="utf-8"
@@ -2165,7 +2165,7 @@ class SceneControllerTests(unittest.TestCase):
         self.assertEqual(server.applied["scripts_hash"], expected[1])
 
     def test_switch_error_cancels_pause(self):
-        from server_main import SceneController
+        from pyengine.server import SceneController
 
         class Runtime:
             scene_file = "scene.json"
@@ -2526,7 +2526,7 @@ class WaitSceneTests(unittest.TestCase):
         import shutil
         import tempfile
 
-        from server_main import _expected_network_object_count
+        from pyengine.server import _expected_network_object_count
 
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -2562,7 +2562,7 @@ class WaitSceneTests(unittest.TestCase):
         import shutil
         import tempfile
 
-        from server_main import _expected_network_object_count, _wait_scene
+        from pyengine.server import _expected_network_object_count, _wait_scene
 
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -2622,7 +2622,7 @@ class WaitSceneTests(unittest.TestCase):
         import shutil
         import tempfile
 
-        from server_main import _wait_scene
+        from pyengine.server import _wait_scene
 
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -2643,7 +2643,7 @@ class WaitSceneTests(unittest.TestCase):
     def test_unreadable_scene_falls_back_to_stable_registry(self):
         import tempfile
 
-        from server_main import _expected_network_object_count, _wait_scene
+        from pyengine.server import _expected_network_object_count, _wait_scene
 
         with tempfile.TemporaryDirectory() as directory:
             missing = os.path.join(directory, "nope.json")

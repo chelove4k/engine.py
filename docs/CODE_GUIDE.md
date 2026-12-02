@@ -11,7 +11,7 @@
 
 - [Четыре слоя проекта](#четыре-слоя-проекта)
 - [Потоки выполнения](#потоки-выполнения)
-- [Корневые модули](#корневые-модули)
+- [Модули движка](#модули-движка)
 - [Пакет `net`](#пакет-net)
 - [Контент `access`](#контент-access)
 - [Тесты](#тесты)
@@ -24,10 +24,11 @@
 
 | Слой | Файлы | Роль |
 | --- | --- | --- |
-| Публичный API | `pyengine.py` | То, с чем работает автор скрипта: `GameObject`, `script`, `Component`, ввод, камера |
-| Ядро/процессы | `render.py`, `stream.py`, `scripter_runner.py`, `server_main.py`, `client_main.py` | Окно, реестр объектов, исполнение скриптов, запуск сервера и клиента |
-| Инфраструктура | `memory_lib.py`, `config.py`, `scene.py`, `prefabs.py`, `collision.py`, `caches.py`, `console.py`, `audio.py` | Разделяемая память, валидация сцен, префабы, коллизии, консоль, звук |
-| Инструменты | `editor.py`, `editor_model.py`, `debug_tools.py`, `tools/` | Визуальный редактор сцен, модель его документа, мини-консоль отладки, служебные скрипты |
+| Публичный API | `pyengine/api.py` | То, с чем работает автор скрипта: `GameObject`, `script`, `Component`, ввод, камера |
+| Точки входа | `render.py`, `editor.py`, `client_main.py`, `server_main.py` | Тонкие лаунчеры; сохраняют привычные команды `python render.py` и т. п. |
+| Ядро/процессы | `pyengine/render.py`, `pyengine/stream.py`, `pyengine/scripter_runner.py`, `pyengine/server.py`, `net/` | Окно, реестр объектов, исполнение скриптов, запуск сервера и клиента |
+| Инфраструктура | `pyengine/memory_lib.py`, `pyengine/config.py`, `pyengine/scene.py`, `pyengine/prefabs.py`, `pyengine/collision.py`, `pyengine/caches.py`, `pyengine/console.py`, `pyengine/audio.py` | Разделяемая память, валидация сцен, префабы, коллизии, консоль, звук |
+| Инструменты | `pyengine/editor/app.py`, `pyengine/editor/model.py`, `pyengine/debug_tools.py`, `tools/` | Визуальный редактор сцен, модель его документа, мини-консоль отладки, служебные скрипты |
 | Сеть | `net/*` | Протокол, транспорт, сервер, клиент, предсказание и снапшоты |
 
 Главная мысль: **одна и та же симуляция** исполняется в процессе
@@ -91,9 +92,9 @@ Arcade Window + Stream (после WELCOME)
 
 ---
 
-## Корневые модули
+## Модули движка
 
-### `pyengine.py` — публичный API и объектная модель
+### `pyengine/api.py` — публичный API и объектная модель
 
 **Зачем:** всё, что импортирует автор скрипта: `from pyengine import *`.
 
@@ -131,7 +132,7 @@ Arcade Window + Stream (после WELCOME)
 **Важно:** `script.step()` вызывает не рендер, а `scripter_runner`. Один
 экземпляр скрипта живёт в процессе симуляции и видит общие кэши.
 
-### `render.py` — окно Arcade и клиентская сторона сети
+### `pyengine/render.py` — окно Arcade и клиентская сторона сети
 
 **Зачем:** показать мир и связать ввод, камеру, спрайты и сетевой клиент.
 
@@ -172,7 +173,7 @@ Arcade Window + Stream (после WELCOME)
 **Ключевая деталь:** клиентский `Stream` создаётся **после** `WELCOME`, чтобы
 не запустить чужие `replicate`-скрипты и знать свой `owner_render_id`.
 
-### `ui_subset.py` — строгая схема и layout UI-subset
+### `pyengine/ui_subset.py` — строгая схема и layout UI-subset
 
 **Зачем:** разобрать авторский HTML/CSS-подобный документ и получить дерево
 элементов с вычисленными стилями и координатами, не завися от Arcade.
@@ -198,7 +199,7 @@ Arcade Window + Stream (после WELCOME)
 **Важно:** модуль не импортирует Arcade. Измерение текста передаётся снаружи,
 поэтому парсер, CSS и layout проверяются обычными unit-тестами.
 
-### `ui_runtime.py` — нативная отрисовка и Python-контроллеры
+### `pyengine/ui_runtime.py` — нативная отрисовка и Python-контроллеры
 
 **Зачем:** показать `UIDocument` примитивами Arcade и связать его с Python
 вместо JavaScript.
@@ -226,7 +227,7 @@ Arcade Window + Stream (после WELCOME)
 **Ключевая деталь:** runtime получает события первым и возвращает `bool`;
 автоматического монтирования UI в `Game` в v1 нет — это отдельное окно.
 
-### `stream.py` — реестр объектов и диспетчер команд
+### `pyengine/stream.py` — реестр объектов и диспетчер команд
 
 **Зачем:** единственный владелец реестра объектов и `render_id`.
 
@@ -260,7 +261,7 @@ Arcade Window + Stream (после WELCOME)
   добавил их в снапшоты без опроса всего реестра.
 - Запуск процессов `scripter_runner` (`__start_scripter_runners`).
 
-### `scripter_runner.py` — кооперативный исполнитель скриптов
+### `pyengine/scripter_runner.py` — кооперативный исполнитель скриптов
 
 **Зачем:** один процесс и один поток на всю симуляцию.
 
@@ -298,7 +299,7 @@ Arcade Window + Stream (после WELCOME)
 - `__remove_spawned()` вызывается по `net_leave` и удаляет объекты игрока;
   `net_scene_reset` очищает трекинг без `remove()`, так как сцена уже пуста.
 
-### `server_main.py` — headless-сервер
+### `pyengine/server.py` — headless-сервер
 
 **Зачем:** поднять авторитетный мир без окна Arcade.
 
@@ -323,9 +324,9 @@ Arcade Window + Stream (после WELCOME)
 ### `client_main.py` — точка входа клиента
 
 20 строк: вызывает `render.main(["--mode", "join", *sys.argv[1:]])`.
-Вся логика клиента — в `render.py` и `net/client.py`.
+Вся логика клиента — в `pyengine/render.py` и `net/client.py`.
 
-### `config.py` — общие константы и раскладки памяти
+### `pyengine/config.py` — общие константы и раскладки памяти
 
 **Зачем:** одно место для чисел, от которых зависят все процессы.
 
@@ -340,7 +341,7 @@ Arcade Window + Stream (после WELCOME)
 - `pack_pressed_keys` / `unpack_pressed_keys` / `unpack_input_state` — ввод
   в фиксированных слотах shared memory.
 
-### `scene.py` — схема и валидация сцен
+### `pyengine/scene.py` — схема и валидация сцен
 
 **Зачем:** не пускать в движок некорректный JSON.
 
@@ -356,7 +357,7 @@ Arcade Window + Stream (после WELCOME)
   полей, чисел, строк и лишних компонентов.
 - `validate_cache_string()` — ограничение длины строки под слот shared memory.
 
-### `prefabs.py` — JSON-шаблоны объектов
+### `pyengine/prefabs.py` — JSON-шаблоны объектов
 
 **Зачем:** не дублировать одинаковые объекты в каждой сцене.
 
@@ -366,7 +367,7 @@ Arcade Window + Stream (после WELCOME)
 Циклические ссылки отклоняются, относительные пути разрешаются от каталога
 проекта.
 
-### `editor_model.py` — документ редактора
+### `pyengine/editor/model.py` — документ редактора
 
 **Зачем:** держать загрузку, правки и сохранение сцены отдельно от окна.
 
@@ -439,7 +440,7 @@ Arcade Window + Stream (после WELCOME)
 пустое значение удаляет ключ, потому что `validate_trigger` не принимает
 пустые списки.
 
-### `debug_tools.py` — мини-консоль и запуск теста
+### `pyengine/debug_tools.py` — мини-консоль и запуск теста
 
 **Зачем:** отделить буфер ввода и сборку команды запуска от Arcade, чтобы
 проверять их обычными юнит-тестами.
@@ -452,7 +453,7 @@ Arcade Window + Stream (после WELCOME)
 строки журнала; `console_panel_rect()`/`point_in_rect()` дают общую геометрию
 панели для отрисовки и попадания колеса мыши.
 
-### `editor.py` — визуальный редактор сцен и префабов
+### `pyengine/editor/app.py` — визуальный редактор сцен и префабов
 
 **Зачем:** редактировать JSON-сцены, не запуская игру.
 
@@ -538,7 +539,7 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 выбор, перетаскивание, undo, стрелки, правка имени, поиск и применение
 скрипта и спрайта из `access`).
 
-### `triggers.py` — схема и геометрия триггер-зон
+### `pyengine/triggers.py` — схема и геометрия триггер-зон
 
 **Зачем:** отделить проверку `trigger` от сцены и сетевого слоя.
 
@@ -547,7 +548,7 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 полями, OR внутри списков), `convex_polygon_contains_point()` и
 `TriggerTarget` — снимок объекта, попавшего под фильтр.
 
-### `collision.py` — геометрия коллизий
+### `pyengine/collision.py` — геометрия коллизий
 
 **Зачем:** проверять пересечения `Transform`-полигонов.
 
@@ -556,13 +557,13 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 поворота и масштаба), `convex_polygons_overlap()` — SAT для выпуклых
 многоугольников.
 
-### `caches.py` — общие подклассы кэшей
+### `pyengine/caches.py` — общие подклассы кэшей
 
 `VisualCache` и `IdCache` — наследники `ObjectCache` с фиксированными
 раскладками полей. Вынесены сюда, чтобы `pyengine`, `render`, `stream` и
 `scripter_runner` не дублировали определения.
 
-### `memory_lib.py` — разделяемая память
+### `pyengine/memory_lib.py` — разделяемая память
 
 **Зачем:** быстрый обмен состоянием между процессами без `Manager` в горячем
 пути.
@@ -580,7 +581,7 @@ X/Y, слой, спрайт и скрипты. Набор полей завис�
 - `FieldView` и `PositionView` — лёгкие представления одного поля/блока
   `x, y, tick`, чтобы не собирать словарь на каждый кадр.
 
-### `console.py` — консольные команды движка
+### `pyengine/console.py` — консольные команды движка
 
 **Зачем:** отладка без перезапуска.
 
@@ -734,7 +735,7 @@ CRC32 сцены и скриптов. При входе клиент и серв
 - `set_owner_render_id(...)` — обновление слота на месте после `SCENE`;
   объект общий для всех скриптов процесса, поэтому перезапуск не нужен.
 
-### `audio.py`
+### `pyengine/audio.py`
 
 - `AudioManager` — рендерер: лениво импортирует Arcade, кэширует звуки,
   хранит активные плееры, музыку и мастер-громкость; ведёт слушателя
@@ -938,50 +939,52 @@ round-trip JSON.
 
 | Задача | Куда смотреть |
 | --- | --- |
-| Добавить метод в API скрипта | `pyengine.py`, класс `script` |
+| Добавить метод в API скрипта | `pyengine/api.py`, класс `script` |
 | Изменить движение демо-объекта | `access/scripts/test.py`, `net_player.py` |
 | Добавить компонент | `access/components/`, затем ключ в JSON-сцене |
-| Поменять тик/задержки | `config.py`, `net/config.py` |
-| Разобраться с регистрацией и `render_id` | `stream.py` + `GameObject.register()` |
-| Изменить формат сцены | `scene.py` (`OBJECT_TYPE_RULES`) |
-| Отредактировать сцену визуально | `editor.py`, логика — `editor_model.py` |
-| Запустить сцену из редактора на тест | `editor.py` (`action_test`), `debug_tools.py` (`build_debug_command`) |
-| Дополнить мини-консоль движка | `render.py` (`_debug_execute`), `debug_tools.py` |
-| Ускорить обмен между процессами | `memory_lib.py` |
+| Поменять тик/задержки | `pyengine/config.py`, `net/config.py` |
+| Разобраться с регистрацией и `render_id` | `pyengine/stream.py` + `GameObject.register()` |
+| Изменить формат сцены | `pyengine/scene.py` (`OBJECT_TYPE_RULES`) |
+| Отредактировать сцену визуально | `pyengine/editor/app.py`, логика — `pyengine/editor/model.py` |
+| Запустить сцену из редактора на тест | `pyengine/editor/app.py` (`action_test`), `pyengine/debug_tools.py` (`build_debug_command`) |
+| Дополнить мини-консоль движка | `pyengine/render.py` (`_debug_execute`), `pyengine/debug_tools.py` |
+| Ускорить обмен между процессами | `pyengine/memory_lib.py` |
 | Изменить сетевой протокол | `net/protocol.py`, затем `net/server.py` / `net/client.py` |
-| Починить «дёргание» удалённых объектов | `render.py` (`_position_from_history`, `_interpolate_sprite_positions`), `net/config.py` |
-| Понять предсказание и коррекции | `net/reconcile.py`, `render.py` (`_apply_net_corrections`) |
-| Добавить серверную команду | `server_main.py` (`ServerConsole`) |
-| Изменить тег, атрибут или CSS-свойство UI | `ui_subset.py`, `ui_runtime.py`, `docs/UI_SUBSET.md` |
-| Поменять окно/запуск UI | `render.py` (`--ui`), `ui_runtime.py` (`run_ui`, `UIDemoWindow`) |
-| Понять раскладку UI | `ui_subset.py` (`_Layout`), `ui_runtime.py` (`UIViewport.layout`) |
+| Починить «дёргание» удалённых объектов | `pyengine/render.py` (`_position_from_history`, `_interpolate_sprite_positions`), `net/config.py` |
+| Понять предсказание и коррекции | `net/reconcile.py`, `pyengine/render.py` (`_apply_net_corrections`) |
+| Добавить серверную команду | `pyengine/server.py` (`ServerConsole`) |
+| Изменить тег, атрибут или CSS-свойство UI | `pyengine/ui_subset.py`, `pyengine/ui_runtime.py`, `docs/UI_SUBSET.md` |
+| Поменять окно/запуск UI | `pyengine/render.py` (`--ui`), `pyengine/ui_runtime.py` (`run_ui`, `UIDemoWindow`) |
+| Понять раскладку UI | `pyengine/ui_subset.py` (`_Layout`), `pyengine/ui_runtime.py` (`UIViewport.layout`) |
 
 ---
 
 ## Карта зависимостей
 
 ```text
-render.py ───────► pyengine.py ───────► memory_lib.py
-    │                  │                     ▲
-    │                  └──► scene.py          │
-    ├──► stream.py ─────────► caches.py ──────┘
+render.py ───────► pyengine/render.py ───────► pyengine/api.py ───────► pyengine/memory_lib.py
+    │                  │                          │
+    │                  └──► pyengine/scene.py     │
+    ├──► pyengine/stream.py ─────────► pyengine/caches.py ──────┘
     │       │
-    │       └──► scripter_runner.py ───► net/simulation.py
+    │       └──► pyengine/scripter_runner.py ───► net/simulation.py
     │                                      │
     └──► net/client.py ───► net/state.py   │
              │             net/reconcile.py│
              └──► net/protocol.py ◄────────┘
                         ▲
-server_main.py ───► net/server.py ───► net/engine_world.py
-       │                  │
-       └──► stream.py     └──► net/transport.py
+server_main.py ───► pyengine/server.py ───► net/server.py ───► net/engine_world.py
+       │                  │                  │
+       │                  └──► pyengine/stream.py
+       │                                     └──► net/transport.py
+       └──► pyengine/render.py (host-режим)
 
-render.py ───► ui_runtime.py ───► ui_subset.py
+render.py ───► pyengine/render.py ───► pyengine/ui_runtime.py ───► pyengine/ui_subset.py
     (--ui)          │
                     └──► pyengine-контроллер пользователя (UIView)
 
-config.py и scene.py — общие листья: их импортируют почти все модули.
+pyengine/config.py и pyengine/scene.py — общие листья: их импортируют почти все модули.
 ```
 
 Стрелки означают «использует». Циклов между слоями нет: сеть не импортирует
-Arcade, а `pyengine.py` не знает про `GameServer`.
+Arcade, а `pyengine/api.py` не знает про `GameServer`.

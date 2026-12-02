@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from editor_model import (
+from pyengine.editor.model import (
     OBJECT_FORM_FIELDS,
     OBJECT_TYPES,
     MIN_VIEWPORT_WIDTH,
@@ -38,9 +38,9 @@ from editor_model import (
     script_template,
     unique_path,
 )
-from config import PROJECT_DIR
-from prefabs import resolve_prefab
-from scene import validate_object_data, validate_scene_hierarchy
+from pyengine.config import PROJECT_DIR
+from pyengine.prefabs import resolve_prefab
+from pyengine.scene import validate_object_data, validate_scene_hierarchy
 
 
 class EditorTestCase(unittest.TestCase):

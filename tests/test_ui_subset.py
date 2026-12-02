@@ -4,7 +4,7 @@ from pathlib import Path
 
 import arcade
 
-from ui_subset import (
+from pyengine.ui_subset import (
     UIDocument,
     UISubsetError,
     compute_styles,
@@ -13,7 +13,7 @@ from ui_subset import (
     parse_css,
     parse_markup,
 )
-from ui_runtime import UIViewport, load_controller, parse_ui_size
+from pyengine.ui_runtime import UIViewport, load_controller, parse_ui_size
 
 
 def fixed_measure(text, font_size, bold):

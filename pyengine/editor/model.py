@@ -21,10 +21,10 @@ import shutil
 import unicodedata
 from pathlib import Path
 
-from collision import polygon_bounds, transform_polygon
-from config import PROJECT_DIR, resolve_project_path
-from prefabs import PREFAB_FIELD, load_prefab, resolve_prefab
-from scene import (
+from ..collision import polygon_bounds, transform_polygon
+from ..config import PROJECT_DIR, resolve_project_path
+from ..prefabs import PREFAB_FIELD, load_prefab, resolve_prefab
+from ..scene import (
     ENGINE_FIELDS,
     OBJECT_TYPE_RULES,
     RESERVED_COMPONENT_PROPERTIES,
@@ -33,7 +33,7 @@ from scene import (
     validate_object_data,
     validate_scene_hierarchy,
 )
-from triggers import TRIGGER_FILTER_FIELDS, convex_polygon_contains_point
+from ..triggers import TRIGGER_FILTER_FIELDS, convex_polygon_contains_point
 
 MAX_UNDO = 200
 DEFAULT_HALF_SIZE = 16.0

@@ -2,7 +2,7 @@ import math
 import queue
 import threading
 import time
-from memory_lib import ObjectCache
+from .memory_lib import ObjectCache
 
 
 class OverlaySettings:

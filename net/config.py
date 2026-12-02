@@ -10,7 +10,7 @@ import os
 import threading
 
 try:  # при запуске из каталога движка
-    from config import FIXED_DT, SIMULATION_HZ
+    from pyengine.config import FIXED_DT, SIMULATION_HZ
 except ImportError:  # автономные тесты/утилиты
     SIMULATION_HZ = 100
     FIXED_DT = 1.0 / SIMULATION_HZ

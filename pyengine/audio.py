@@ -51,7 +51,7 @@ def _resolve(path) -> str:
     if text.startswith(":"):
         return text
     candidate = Path(text).expanduser()
-    from config import resolve_project_path
+    from .config import resolve_project_path
 
     resolved = (
         candidate if candidate.is_absolute() else resolve_project_path(candidate)

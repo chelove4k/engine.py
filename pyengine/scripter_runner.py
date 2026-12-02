@@ -4,18 +4,18 @@ import sys
 import time
 import traceback
 
-from caches import IdCache, VisualCache
-from config import (
+from .caches import IdCache, VisualCache
+from .config import (
     ENGINE_STATE_LOOP_FIELDS,
     FIXED_DT,
     PROJECT_DIR,
     SCRIPT_UPDATE_PERIOD,
     resolve_project_path,
 )
-from memory_lib import FieldView, ObjectCache
+from .memory_lib import FieldView, ObjectCache
 from net.script_api import ScriptNet
 from net.simulation import ServerSimulation
-from pyengine import create_object
+from .api import create_object
 
 
 class scripter_runner:

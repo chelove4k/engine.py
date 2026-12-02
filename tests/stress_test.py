@@ -47,7 +47,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from config import (  # noqa: E402
+from pyengine.config import (  # noqa: E402
     DIRTY_RING_CAPACITY,
     ENGINE_STATE_SEGMENT_BYTES,
     ENGINE_STATE_STRUCT,
@@ -61,7 +61,7 @@ from config import (  # noqa: E402
     SCRIPT_UPDATE_HZ,
     SIMULATION_HZ,
 )
-from memory_lib import FieldView, ObjectCache, ValueCache  # noqa: E402
+from pyengine.memory_lib import FieldView, ObjectCache, ValueCache  # noqa: E402
 
 
 VISUAL_STRUCT = {
@@ -466,7 +466,7 @@ def run_contention(args) -> ScenarioResult:
 def run_collision(args) -> ScenarioResult:
     """Измеряет преобразования полигонов и проверки пересечения SAT."""
 
-    from collision import (
+    from pyengine.collision import (
         convex_polygons_overlap,
         transform_polygon,
         validate_convex_polygon,
@@ -574,7 +574,7 @@ class _FakeSprite:
 def run_render(args) -> ScenarioResult:
     """Измеряет реальный код истории позиций рендера и интерполяции."""
 
-    import render
+    import pyengine.render as render
 
     result = ScenarioResult("render")
     objects = max(1, int(args.objects))
@@ -829,8 +829,8 @@ class LiveStreamHarness:
         self._closed = False
 
     def __enter__(self):
-        import render
-        import stream
+        import pyengine.render as render
+        import pyengine.stream as stream
 
         self.manager = multiprocessing.Manager()
         self.render_in_stream = multiprocessing.Queue()
@@ -1319,7 +1319,7 @@ def run_scripts(args) -> ScenarioResult:
 def run_motion(args) -> ScenarioResult:
     """Проверяет, что множество движущихся скриптов не замораживает общий render tick."""
 
-    import render
+    import pyengine.render as render
 
     from pyengine import create_object
 

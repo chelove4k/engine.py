@@ -5,7 +5,7 @@
 месте, а модули импортируют их отсюда.
 """
 
-from memory_lib import ObjectCache
+from .memory_lib import ObjectCache
 
 
 class VisualCache(ObjectCache):

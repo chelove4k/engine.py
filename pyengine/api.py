@@ -13,13 +13,13 @@ import uuid
 from contextlib import nullcontext
 from typing import Any
 
-from collision import (
+from .collision import (
     convex_polygons_overlap,
     polygon_bounds,
     transform_polygon,
     validate_convex_polygon,
 )
-from config import (
+from .config import (
     ENGINE_STATE_LOOP_FIELDS,
     FIXED_DT,
     KEYBOARD_EVENT_DOWN,
@@ -32,12 +32,12 @@ from config import (
     SCRIPT_UPDATE_PERIOD,
     unpack_pressed_keys,
 )
-from audio import ScriptAudio
-from caches import IdCache, VisualCache
-from memory_lib import FieldView, ValueCache
+from .audio import ScriptAudio
+from .caches import IdCache, VisualCache
+from .memory_lib import FieldView, ValueCache
 from net.script_api import ScriptNet
-from prefabs import load_prefab, resolve_prefab
-from scene import (
+from .prefabs import load_prefab, resolve_prefab
+from .scene import (
     RESERVED_COMPONENT_PROPERTIES,
     component_specs_from_data,
     custom_component_names,

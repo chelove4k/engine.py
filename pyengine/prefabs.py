@@ -22,7 +22,7 @@ import copy
 import json
 from pathlib import Path
 
-from config import resolve_project_path
+from .config import resolve_project_path
 
 PREFAB_FIELD = "prefab"
 

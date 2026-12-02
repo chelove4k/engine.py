@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from audio import (
+from pyengine.audio import (
     AudioManager,
     ScriptAudio,
     SoundSource,
@@ -25,7 +25,7 @@ from audio import (
 )
 from net.engine_world import EngineWorld
 from net.script_api import ScriptNet
-from scripter_runner import scripter_runner as Runner
+from pyengine.scripter_runner import scripter_runner as Runner
 
 
 class ScriptNetTests(unittest.TestCase):
@@ -634,7 +634,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         created = types.SimpleNamespace(_render_id=101)
 
         with patch(
-            "scripter_runner.create_object", return_value=created
+            "pyengine.scripter_runner.create_object", return_value=created
         ) as create, patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -680,7 +680,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         )
 
         with patch(
-            "scripter_runner.create_object", return_value=created
+            "pyengine.scripter_runner.create_object", return_value=created
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -716,7 +716,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         )
 
         with patch(
-            "scripter_runner.create_object", return_value=created
+            "pyengine.scripter_runner.create_object", return_value=created
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -734,7 +734,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         created = types.SimpleNamespace(_render_id=9)
 
         with patch(
-            "scripter_runner.create_object", return_value=created
+            "pyengine.scripter_runner.create_object", return_value=created
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -760,7 +760,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         ]
 
         with patch(
-            "scripter_runner.create_object", return_value=created
+            "pyengine.scripter_runner.create_object", return_value=created
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -793,7 +793,7 @@ class RunnerScriptNetTests(unittest.TestCase):
         first = Spawned(11)
         second = Spawned(12)
         with patch(
-            "scripter_runner.create_object", return_value=[first, second]
+            "pyengine.scripter_runner.create_object", return_value=[first, second]
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -826,7 +826,7 @@ class RunnerScriptNetTests(unittest.TestCase):
             _main_in_stream = stream
 
         with patch(
-            "scripter_runner.create_object", return_value=Spawned()
+            "pyengine.scripter_runner.create_object", return_value=Spawned()
         ), patch.object(
             Runner,
             "_scripter_runner__spawn_dependencies",
@@ -965,7 +965,7 @@ class PlayerLifecyclePipelineTests(unittest.TestCase):
             return item
 
         world.set_player_name(1, "Алиса")
-        with patch("scripter_runner.create_object", side_effect=make_object), \
+        with patch("pyengine.scripter_runner.create_object", side_effect=make_object), \
                 patch.object(
                     Runner,
                     "_scripter_runner__spawn_dependencies",
@@ -1295,7 +1295,7 @@ class RenderEngineEventTests(unittest.TestCase):
             self.messages.append(str(message))
 
     def setUp(self):
-        import render
+        import pyengine.render as render
 
         self.render = render
         self.FakeRenderer._apply_engine_event = render.Game._apply_engine_event
@@ -1459,7 +1459,7 @@ class RenderEngineEventTests(unittest.TestCase):
         obj.audio.play = lambda path, **kwargs: (_ for _ in ()).throw(
             RuntimeError("device lost")
         )
-        with patch("render.traceback.print_exc"):
+        with patch("pyengine.render.traceback.print_exc"):
             obj._apply_net_events()
         self.assertTrue(obj.messages)
         self.assertIn("audio.play", obj.messages[0])
@@ -1487,7 +1487,7 @@ class PredictionDemoScriptTests(unittest.TestCase):
         from pathlib import Path
 
         from net.directives import parse_network_directives
-        from scene import validate_object_data
+        from pyengine.scene import validate_object_data
 
         root = Path(__file__).resolve().parents[1]
         scene_path = root / "access" / "scenes" / "net_prediction_demo.json"

@@ -5,9 +5,7 @@
 идти, а каждый объект публикует обновления позиции внутри окна интерполяции.
 """
 
-from pyengine import Component
-
-from config import FIXED_DT
+from pyengine import Component, FIXED_DT
 
 
 class motion_component(Component):

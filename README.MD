@@ -77,6 +77,28 @@ pip install -r requirements.txt
 
 ---
 
+## Структура проекта
+
+```text
+render.py          # запуск игры
+editor.py          # запуск редактора сцен
+client_main.py     # подключение клиентом
+server_main.py     # headless-сервер
+ui_runtime.py      # совместимый вход для UI-контроллеров
+pyengine/          # движок: api.py, render.py, stream.py, config.py, editor/ и др.
+net/               # сеть: клиент, сервер, транспорт, TLS
+access/            # сцены, скрипты, компоненты, ресурсы и UI
+tests/             # тесты
+tools/             # служебные утилиты
+docs/              # внутренняя документация
+```
+
+Публичные импорты не изменились: `from pyengine import Component` и
+`from ui_runtime import UIView` работают как раньше. Все команды запуска из
+этого руководства тоже остаются прежними.
+
+---
+
 ## Быстрый старт
 
 ### Одиночная игра

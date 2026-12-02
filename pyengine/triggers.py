@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from collision import transform_polygon, validate_convex_polygon
+from .collision import transform_polygon, validate_convex_polygon
 
 
 TRIGGER_FIELDS = frozenset({

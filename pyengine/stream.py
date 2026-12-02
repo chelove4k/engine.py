@@ -10,29 +10,30 @@ import threading
 import time
 import traceback
 
-from config import (
+from .config import (
     KEYBOARD_EVENT_DOWN,
     KEYBOARD_EVENT_UP,
     MOUSE_MOTION_STRUCT,
     PRESSED_KEY_FIELDS,
+    PROJECT_DIR,
     WORKER_READY_TIMEOUT,
     pack_pressed_keys,
     resolve_project_path,
     unpack_pressed_keys,
 )
-from pyengine import GameObject
-from prefabs import resolve_prefab
-from scene import (
+from .api import GameObject
+from .prefabs import resolve_prefab
+from .scene import (
     OBJECT_TYPE_RULES,
     custom_component_names,
     validate_cache_string,
     validate_object_data,
     validate_scene_hierarchy,
 )
-import scripter_runner
-from memory_lib import FieldView, ObjectCache, ValueCache
-from collision import convex_polygons_overlap, polygon_bounds, transform_polygon
-from triggers import (
+from . import scripter_runner
+from .memory_lib import FieldView, ObjectCache, ValueCache
+from .collision import convex_polygons_overlap, polygon_bounds, transform_polygon
+from .triggers import (
     TriggerTarget,
     filter_matches,
     trigger_world_polygon,
@@ -394,7 +395,7 @@ class Stream:
             if path.parent == Path("."):
                 # Исторический формат: PYENGINE_SCENE=scene1.json — файл
                 # лежит в access/scenes.
-                path = Path(__file__).parent / "access" / "scenes" / path
+                path = PROJECT_DIR / "access" / "scenes" / path
             else:
                 path = resolve_project_path(path)
         if not path.is_file():
@@ -2253,7 +2254,7 @@ class Stream:
             if scene_path.parent == Path("."):
                 # Исторический формат: PYENGINE_SCENE=scene1.json — файл
                 # лежит в access/scenes.
-                scene_path = Path(__file__).parent / "access" / "scenes" / scene_path
+                scene_path = PROJECT_DIR / "access" / "scenes" / scene_path
             else:
                 # Полный или относительный путь от каталога движка — так
                 # сервер может запускать сцены из любого места.

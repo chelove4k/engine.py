@@ -220,7 +220,7 @@ def build_debug_command(scene_path, python_executable=None):
     if not path.is_absolute():
         path = path.resolve()
     executable = str(python_executable or sys.executable)
-    render_script = Path(__file__).resolve().with_name("render.py")
+    render_script = Path(__file__).resolve().parent.parent / "render.py"
     return [
         executable,
         str(render_script),

@@ -9,10 +9,10 @@ from __future__ import annotations
 import copy
 import math
 
-from collision import validate_convex_polygon
-from config import COMPONENTS_DIR, MAX_CACHE_STRING_BYTES, PROJECT_DIR
+from .collision import validate_convex_polygon
+from .config import COMPONENTS_DIR, MAX_CACHE_STRING_BYTES, PROJECT_DIR
 from net.directives import parse_network_directives
-from triggers import validate_trigger
+from .triggers import validate_trigger
 
 
 OBJECT_TYPE_RULES = {

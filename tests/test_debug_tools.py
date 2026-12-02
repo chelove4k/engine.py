@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from debug_tools import (
+from pyengine.debug_tools import (
     DebugConsole,
     build_debug_command,
     console_panel_rect,

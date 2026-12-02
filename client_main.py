@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import sys
 
-from render import main
+from pyengine.render import main
 
 
 if __name__ == "__main__":
     main(["--mode", "join", *sys.argv[1:]])
-       

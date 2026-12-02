@@ -11,8 +11,8 @@ import json
 import zlib
 from pathlib import Path
 
-from config import resolve_project_path
-from prefabs import collect_prefab_paths, resolve_prefab
+from pyengine.config import resolve_project_path
+from pyengine.prefabs import collect_prefab_paths, resolve_prefab
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 

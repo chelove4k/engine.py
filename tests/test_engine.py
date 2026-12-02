@@ -15,11 +15,11 @@ from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
-import console
-import render
-import scripter_runner
-from collision import convex_polygons_overlap, polygon_bounds, transform_polygon
-from memory_lib import FieldView, ObjectCache, ValueCache
+import pyengine.console as console
+import pyengine.render as render
+import pyengine.scripter_runner as scripter_runner
+from pyengine.collision import convex_polygons_overlap, polygon_bounds, transform_polygon
+from pyengine.memory_lib import FieldView, ObjectCache, ValueCache
 from pyengine import (
     GameObject,
     IdCache,
@@ -39,11 +39,11 @@ from pyengine import (
     stash_stream_responses,
     take_stashed_stream_response,
 )
-from prefabs import collect_prefab_paths, resolve_prefab
-from scene import validate_object_data
-from stream import Stream
-from triggers import filter_matches, validate_trigger
-from config import (
+from pyengine.prefabs import collect_prefab_paths, resolve_prefab
+from pyengine.scene import validate_object_data
+from pyengine.stream import Stream
+from pyengine.triggers import filter_matches, validate_trigger
+from pyengine.config import (
     ENGINE_STATE_LOOP_FIELDS,
     ENGINE_STATE_SEGMENT_BYTES,
     ENGINE_STATE_STRUCT,
@@ -177,7 +177,7 @@ class ProjectPathTests(unittest.TestCase):
                     stream.get_script_diff("access/scripts/test.py"), 0
                 )
 
-                from scripter_runner import scripter_runner as Runner
+                from pyengine.scripter_runner import scripter_runner as Runner
                 runner = Runner.__new__(Runner)
                 runner._script_modules = {}
                 module = runner._scripter_runner__load_script_module(
@@ -202,7 +202,7 @@ class TextureFailureTests(unittest.TestCase):
     def test_failed_texture_returns_placeholder_and_is_cached(self):
         game = self.FakeGame()
         with patch(
-            "render.arcade.load_texture",
+            "pyengine.render.arcade.load_texture",
             side_effect=RuntimeError("broken texture"),
         ) as loader:
             first = render.Game._load_texture(game, "bad.png")
@@ -3407,7 +3407,7 @@ class CreateObjectTests(CacheTestCase):
             "x": 1.0, "y": 0.0, "rotation": 0.0, "scale": 1.0,
         })
 
-        with patch("pyengine.transform_polygon", wraps=transform_polygon) as mocked:
+        with patch("pyengine.api.transform_polygon", wraps=transform_polygon) as mocked:
             self.assertTrue(first.Transform.overlaps(second))
             self.assertEqual(mocked.call_count, 2)
 
@@ -5259,7 +5259,7 @@ class CooperativeSchedulerTests(unittest.TestCase):
             self.shutdowns.append((self.name, threading.get_ident()))
 
     def make_runner(self, scripts=None):
-        from scripter_runner import scripter_runner as Runner
+        from pyengine.scripter_runner import scripter_runner as Runner
 
         runner = Runner.__new__(Runner)
         runner.id = 0
@@ -5539,7 +5539,7 @@ class ClientCommandRunnerTests(unittest.TestCase):
             self.commands.append((self.name, data.get("command_name")))
 
     def make_runner(self, scripts):
-        from scripter_runner import scripter_runner as Runner
+        from pyengine.scripter_runner import scripter_runner as Runner
 
         runner = Runner.__new__(Runner)
         runner.id = 0
@@ -5625,7 +5625,7 @@ class NetEventRunnerTests(unittest.TestCase):
             self.events.append((name, payload))
 
     def make_runner(self, scripts):
-        from scripter_runner import scripter_runner as Runner
+        from pyengine.scripter_runner import scripter_runner as Runner
 
         runner = Runner.__new__(Runner)
         runner.id = 0
@@ -5658,7 +5658,7 @@ class NetEventRunnerTests(unittest.TestCase):
             1: (alive, 0, "alive.py"),
         })
 
-        with patch("scripter_runner.traceback.print_exc"):
+        with patch("pyengine.scripter_runner.traceback.print_exc"):
             runner._scripter_runner__handle_worker_message({
                 "command": "dispatch_event",
                 "name": "boom",
@@ -5765,7 +5765,7 @@ class PlayerEventRunnerTests(unittest.TestCase):
             self.events.append(data)
 
     def make_runner(self, scripts):
-        from scripter_runner import scripter_runner as Runner
+        from pyengine.scripter_runner import scripter_runner as Runner
 
         runner = Runner.__new__(Runner)
         runner.id = 0
@@ -5799,7 +5799,7 @@ class PlayerEventRunnerTests(unittest.TestCase):
             1: (alive, 0, "alive.py"),
         })
 
-        with patch("scripter_runner.traceback.print_exc"):
+        with patch("pyengine.scripter_runner.traceback.print_exc"):
             runner._scripter_runner__handle_worker_message({
                 "command": "player_event", "action": "leave",
                 "client_id": 1,
