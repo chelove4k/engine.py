@@ -67,6 +67,10 @@ HEADER_H = 34
 MIN_ZOOM = 0.02
 MAX_ZOOM = 32.0
 
+CONTOUR_HANDLE_SIZE = 7.0
+CONTOUR_HIT_RADIUS = 9.0
+CONTOUR_EDGE_RADIUS = 7.0
+
 COL_BG = (21, 25, 30)
 COL_VIEW = (26, 31, 37)
 COL_PANEL = (31, 37, 45)
@@ -79,6 +83,8 @@ COL_DIM = (96, 107, 119)
 COL_ACCENT = (4, 152, 187)
 COL_ACCENT_SOFT = (53, 93, 166)
 COL_SELECT = (138, 231, 238)
+COL_CONTOUR = (255, 176, 74)
+COL_CONTOUR_HOVER = (255, 220, 150)
 COL_ERROR = (238, 108, 108)
 COL_OK = (126, 214, 160)
 COL_GRID = (34, 41, 50)
@@ -94,6 +100,8 @@ SHORTCUTS = [
     ("Колесо", "масштаб (не при захвате камеры), в списках — прокрутка"),
     ("F", "показать всю сцену"),
     ("Стрелки", "сдвинуть на 1, Shift — на 10"),
+    ("Вершины контура", "тянуть — изменить; Ctrl+клик по ребру — добавить"),
+    ("Alt + клик по вершине", "удалить вершину контура"),
     ("Delete", "удалить выделенные объекты"),
     ("Ctrl + D", "дублировать"),
     ("Ctrl + Z / Ctrl + Shift + Z", "отмена / повтор"),
@@ -268,6 +276,7 @@ class SceneEditor(arcade.Window):
         self._buttons: list = []
         self._mouse = (0.0, 0.0)
         self._drag = None
+        self._vertex_drag = None
         self._pan = None
         self._box = None
         self._panel_drag = None
@@ -744,19 +753,18 @@ class SceneEditor(arcade.Window):
                     sprite.left, sprite.bottom, sprite.width, sprite.height,
                     COL_SELECT, 2,
                 )
-                polygon = self.doc.geometry(index)
-                if polygon:
-                    arcade.draw_polygon_outline(polygon, (*COL_SELECT, 110), 1)
-            else:
-                polygon = self.doc.geometry(index)
-                if polygon:
-                    arcade.draw_polygon_outline(polygon, COL_SELECT, 2)
+            polygon = self.doc.geometry(index)
+            if polygon:
+                arcade.draw_polygon_outline(polygon, COL_CONTOUR, 1.5)
             position = self.doc.position(index)
             if position is not None:
                 x, y = position
                 arcade.draw_circle_filled(x, y, 4, COL_SELECT)
                 arcade.draw_line(x - 10, y, x + 10, y, COL_SELECT, 1)
                 arcade.draw_line(x, y - 10, x, y + 10, COL_SELECT, 1)
+
+        if len(self.doc.selection) == 1:
+            self._draw_contour_handles(self.doc.selection[0])
 
         if self._box is not None:
             x0, y0, x1, y1 = self._box
@@ -765,6 +773,139 @@ class SceneEditor(arcade.Window):
                 abs(x1 - x0), abs(y1 - y0),
                 COL_SELECT, 1,
             )
+
+    def _single_selection(self):
+        return self.doc.selection[0] if len(self.doc.selection) == 1 else None
+
+    def _draw_contour_handles(self, index):
+        polygon = self.doc.geometry(index)
+        if not polygon:
+            return
+        size = CONTOUR_HANDLE_SIZE / self.cam_zoom
+        hovered = self._contour_vertex_at(
+            *self.screen_to_world(*self._mouse)
+        )
+        for vertex, (x, y) in enumerate(polygon):
+            color = COL_CONTOUR_HOVER if vertex == hovered else COL_CONTOUR
+            arcade.draw_lbwh_rectangle_filled(
+                x - size / 2, y - size / 2, size, size, color
+            )
+            arcade.draw_lbwh_rectangle_outline(
+                x - size / 2, y - size / 2, size, size,
+                (22, 27, 33), 1,
+            )
+
+    def _contour_vertex_at(self, x, y):
+        index = self._single_selection()
+        if index is None:
+            return None
+        polygon = self.doc.geometry(index)
+        if not polygon:
+            return None
+        limit = (CONTOUR_HIT_RADIUS / self.cam_zoom) ** 2
+        best = None
+        best_distance = None
+        for vertex, (point_x, point_y) in enumerate(polygon):
+            distance = (point_x - x) ** 2 + (point_y - y) ** 2
+            if distance > limit:
+                continue
+            if best_distance is None or distance < best_distance:
+                best, best_distance = vertex, distance
+        return best
+
+    def _contour_edge_at(self, x, y):
+        index = self._single_selection()
+        if index is None:
+            return None
+        polygon = self.doc.geometry(index)
+        if not polygon:
+            return None
+        limit = (CONTOUR_EDGE_RADIUS / self.cam_zoom) ** 2
+        best = None
+        best_distance = None
+        for edge, (start_x, start_y) in enumerate(polygon):
+            end_x, end_y = polygon[(edge + 1) % len(polygon)]
+            delta_x, delta_y = end_x - start_x, end_y - start_y
+            length_sq = delta_x * delta_x + delta_y * delta_y
+            if length_sq <= 1e-12:
+                continue
+            ratio = (
+                (x - start_x) * delta_x + (y - start_y) * delta_y
+            ) / length_sq
+            if ratio < 0.0 or ratio > 1.0:
+                continue
+            point_x = start_x + delta_x * ratio
+            point_y = start_y + delta_y * ratio
+            distance = (point_x - x) ** 2 + (point_y - y) ** 2
+            if distance > limit:
+                continue
+            if best_distance is None or distance < best_distance:
+                best = (edge, point_x, point_y)
+                best_distance = distance
+        return best
+
+    def _begin_vertex_drag(self, index, vertex):
+        polygon = self.doc.geometry(index)
+        if not polygon or not 0 <= vertex < len(polygon):
+            return
+        self._vertex_drag = {
+            "index": index,
+            "vertex": vertex,
+            "snapshot": False,
+        }
+        self.set_status(
+            "Тяните вершину контура; Ctrl+клик по ребру добавляет точку",
+            seconds=2.5,
+        )
+
+    def _drag_contour_vertex(self, x, y):
+        drag = self._vertex_drag
+        if drag is None:
+            return
+        index = drag["index"]
+        local = self.doc.world_to_local(index, x, y)
+        if local is None:
+            return
+        try:
+            # Первая удачная правка создаёт точку отмены; неудачная
+            # (невыпуклый контур) не должна оставлять пустой шаг в истории.
+            self.doc.set_polygon_vertex(
+                index,
+                drag["vertex"],
+                local[0],
+                local[1],
+                snapshot=not drag["snapshot"],
+            )
+        except (ValueError, IndexError) as error:
+            self.set_status(f"Контур: {error}", error=True, seconds=1.5)
+            return
+        drag["snapshot"] = True
+        self._dirty_indices.add(index)
+
+    def _insert_contour_vertex(self, index, edge, x, y):
+        local = self.doc.world_to_local(index, x, y)
+        if local is None:
+            return
+        try:
+            self.doc.insert_polygon_vertex(
+                index, edge, local[0], local[1]
+            )
+        except (ValueError, IndexError) as error:
+            self.set_status(f"Контур: {error}", error=True)
+            return
+        self._dirty_indices.add(index)
+        self.set_status("Вершина добавлена", ok=True, seconds=2.0)
+
+    def _delete_contour_vertex(self, index, vertex):
+        try:
+            removed = self.doc.delete_polygon_vertex(index, vertex)
+        except (ValueError, IndexError) as error:
+            self.set_status(f"Контур: {error}", error=True)
+            return
+        if not removed:
+            return
+        self._dirty_indices.add(index)
+        self.set_status("Вершина удалена", ok=True, seconds=2.0)
 
     def _draw_chrome(self):
         width, height = self.width, self.height
@@ -1920,6 +2061,16 @@ class SceneEditor(arcade.Window):
                     ),
                 ),
             )
+            polygon = self.doc.polygon(index)
+            if polygon is not None:
+                has_collider = isinstance(view.get("transform"), dict)
+                note = f"{len(polygon)} верш. · правка на сцене"
+                if not has_collider:
+                    note = f"{len(polygon)} верш. по умолчанию · правка на сцене"
+                add(
+                    "collision", "Контур", note,
+                    path=("transform", "polygon"),
+                )
 
         trigger = view.get("trigger")
         if isinstance(trigger, dict):
@@ -1935,6 +2086,13 @@ class SceneEditor(arcade.Window):
                 lambda text: self._set_number(index, ("trigger", "scale"), text),
                 ("trigger", "scale"),
             )
+            polygon = self.doc.polygon(index)
+            if polygon is not None:
+                add(
+                    "collision", "Контур",
+                    f"{len(polygon)} верш. · правка на сцене",
+                    path=("trigger", "polygon"),
+                )
             activates = trigger.get("activates")
             if not isinstance(activates, dict):
                 activates = {}
@@ -3584,6 +3742,22 @@ class SceneEditor(arcade.Window):
             return
 
         world_x, world_y = self.screen_to_world(x, y)
+        selected = self._single_selection()
+        if selected is not None:
+            vertex = self._contour_vertex_at(world_x, world_y)
+            if modifiers & arcade.key.MOD_ALT:
+                if vertex is not None:
+                    self._delete_contour_vertex(selected, vertex)
+                    return
+            elif vertex is not None:
+                self._begin_vertex_drag(selected, vertex)
+                return
+            if modifiers & arcade.key.MOD_CTRL:
+                edge = self._contour_edge_at(world_x, world_y)
+                if edge is not None:
+                    self._insert_contour_vertex(selected, *edge)
+                    return
+
         index = self._hit_test(world_x, world_y)
         if index is None:
             if not (modifiers & arcade.key.MOD_SHIFT):
@@ -3630,6 +3804,10 @@ class SceneEditor(arcade.Window):
             return
         if self._panel_drag is not None:
             self._panel_drag_move(x, y)
+            return
+        if self._vertex_drag is not None:
+            world_x, world_y = self.screen_to_world(x, y)
+            self._drag_contour_vertex(world_x, world_y)
             return
         if self._library_drag is not None:
             start_x, start_y = self._library_drag["start"]
@@ -3693,6 +3871,7 @@ class SceneEditor(arcade.Window):
             self._panel_release()
         self._pan = None
         self._drag = None
+        self._vertex_drag = None
         if self._box is not None:
             x0, y0, x1, y1 = self._box
             self._box = None
@@ -4660,6 +4839,81 @@ def _run_self_test(window):
         f"стрелка вправо: {start} -> {nudged}",
     )
     document.undo()
+
+    # Контур: вершина тянется мышью, Ctrl+клик по ребру добавляет точку,
+    # Alt+клик по вершине удаляет её.
+    window.fit_view()
+    document.selection = [index]
+    polygon = document.polygon(index)
+    check(polygon is not None, "у выделенного объекта нет контура")
+    if polygon:
+        center_x = sum(point[0] for point in polygon) / len(polygon)
+        center_y = sum(point[1] for point in polygon) / len(polygon)
+        vertex_x, vertex_y = polygon[0]
+        direction_x, direction_y = vertex_x - center_x, vertex_y - center_y
+        length = math.hypot(direction_x, direction_y)
+        if length > 1e-9:
+            target_x = vertex_x + direction_x / length * 8
+            target_y = vertex_y + direction_y / length * 8
+            press_x, press_y = window.world_to_screen(vertex_x, vertex_y)
+            drag_x, drag_y = window.world_to_screen(target_x, target_y)
+            check(
+                window.in_viewport(press_x, press_y),
+                "вершина контура вне области мира",
+            )
+            window.on_mouse_press(
+                press_x, press_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            check(
+                window._vertex_drag is not None,
+                "вершина контура не захватилась мышью",
+            )
+            window.on_mouse_drag(
+                drag_x, drag_y, drag_x - press_x, drag_y - press_y,
+                arcade.MOUSE_BUTTON_LEFT, 0,
+            )
+            window.on_mouse_release(
+                drag_x, drag_y, arcade.MOUSE_BUTTON_LEFT, 0
+            )
+            moved = document.polygon(index)
+            check(
+                moved is not None and moved[0] != polygon[0],
+                "перетаскивание не изменило вершину контура",
+            )
+            document.undo()
+
+        polygon = document.polygon(index)
+        if polygon:
+            start_x, start_y = polygon[0]
+            end_x, end_y = polygon[1]
+            middle_x = (start_x + end_x) / 2
+            middle_y = (start_y + end_y) / 2
+            click_x, click_y = window.world_to_screen(middle_x, middle_y)
+            before_count = len(polygon)
+            window.on_mouse_press(
+                click_x, click_y, arcade.MOUSE_BUTTON_LEFT,
+                arcade.key.MOD_CTRL,
+            )
+            check(
+                len(document.polygon(index)) == before_count + 1,
+                "Ctrl+клик по ребру не добавил вершину контура",
+            )
+            document.undo()
+
+        polygon = document.polygon(index)
+        if polygon and len(polygon) > 3:
+            vertex_x, vertex_y = polygon[0]
+            click_x, click_y = window.world_to_screen(vertex_x, vertex_y)
+            before_count = len(polygon)
+            window.on_mouse_press(
+                click_x, click_y, arcade.MOUSE_BUTTON_LEFT,
+                arcade.key.MOD_ALT,
+            )
+            check(
+                len(document.polygon(index)) == before_count - 1,
+                "Alt+клик не удалил вершину контура",
+            )
+            document.undo()
 
     # Инспектор: правка поля «Имя» через буфер ввода.
     rows = window._inspector_fields(index)

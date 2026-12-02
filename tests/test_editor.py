@@ -682,6 +682,112 @@ class EditorDocumentTests(EditorTestCase):
 
         self.assertEqual(document.entry(0)["trigger"]["position"], [100, 200])
 
+    def test_default_contour_turns_into_transform_on_first_edit(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+            },
+        ])
+
+        polygon = document.polygon(0)
+        self.assertEqual(len(polygon), 4)
+        self.assertNotIn("transform", document.entry(0))
+
+        self.assertTrue(document.set_polygon_vertex(0, 0, -20, -20))
+
+        self.assertIn("transform", document.entry(0))
+        self.assertEqual(len(document.polygon(0)), 4)
+        validate_object_data(document.view(0))
+
+        document.undo()
+        self.assertNotIn("transform", document.entry(0))
+
+    def test_nonconvex_contour_edit_leaves_document_untouched(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+                "transform": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]]
+                },
+            },
+        ])
+        before = document.polygon(0)
+        undo_before = len(document.undo_stack)
+
+        with self.assertRaisesRegex(ValueError, "выпукл"):
+            document.set_polygon_vertex(0, 0, 100, 0)
+
+        self.assertEqual(document.polygon(0), before)
+        self.assertEqual(len(document.undo_stack), undo_before)
+
+    def test_insert_and_delete_contour_vertices(self):
+        document = self.load_scene([
+            {
+                "object_type": "trigger_object",
+                "id": {"name": "zone", "class": "Zone", "type": "trigger_object"},
+                "trigger": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]],
+                    "position": [5, 6],
+                    "activates": {},
+                },
+            },
+        ])
+
+        self.assertTrue(document.insert_polygon_vertex(0, 0, 0, -10))
+
+        self.assertEqual(len(document.polygon(0)), 5)
+        self.assertEqual(document.polygon(0)[1], (0.0, -10.0))
+        self.assertEqual(len(document.entry(0)["trigger"]["polygon"]), 5)
+        validate_object_data(document.view(0))
+
+        self.assertTrue(document.delete_polygon_vertex(0, 1))
+        self.assertEqual(len(document.polygon(0)), 4)
+
+        document.delete_polygon_vertex(0, 0)
+        self.assertEqual(len(document.polygon(0)), 3)
+        with self.assertRaisesRegex(ValueError, "трёх"):
+            document.delete_polygon_vertex(0, 0)
+        self.assertEqual(len(document.polygon(0)), 3)
+
+    def test_world_to_local_respects_rotation_and_scale(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [10, 20], "scale": 2,
+                    "rotation": 90, "alpha": 1,
+                },
+                "transform": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]]
+                },
+            },
+        ])
+
+        local = document.world_to_local(0, 2, 26)
+
+        self.assertAlmostEqual(local[0], 3.0)
+        self.assertAlmostEqual(local[1], 4.0)
+
+        outward = document.world_to_local(0, 38, -8)
+        self.assertAlmostEqual(outward[0], -14.0)
+        self.assertAlmostEqual(outward[1], -14.0)
+
+        self.assertTrue(
+            document.set_polygon_vertex(0, 0, *outward)
+        )
+        self.assertEqual(document.polygon(0)[0], (-14.0, -14.0))
+
     def test_trigger_filter_set_and_clear(self):
         document = self.load_scene([
             {

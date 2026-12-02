@@ -21,7 +21,11 @@ import shutil
 import unicodedata
 from pathlib import Path
 
-from ..collision import polygon_bounds, transform_polygon
+from ..collision import (
+    polygon_bounds,
+    transform_polygon,
+    validate_convex_polygon,
+)
 from ..config import PROJECT_DIR, resolve_project_path
 from ..prefabs import PREFAB_FIELD, load_prefab, resolve_prefab
 from ..scene import (
@@ -1270,6 +1274,133 @@ class EditorDocument:
             return False
         return self.set_field(
             index, target, [float(x), float(y)], snapshot=snapshot
+        )
+
+    def polygon_path(self, index: int):
+        """Путь к локальному контуру: transform или trigger, если он есть."""
+
+        view = self.view(index)
+        if isinstance(view.get("trigger"), dict):
+            return ("trigger", "polygon")
+        if isinstance(view.get("visual"), dict):
+            return ("transform", "polygon")
+        return None
+
+    def polygon(self, index: int):
+        """Локальные вершины контура или ``None`` для объекта без геометрии.
+
+        Для визуального объекта без ``transform`` возвращается контур по
+        умолчанию: редактор показывает его как заготовку, а первая правка
+        создаёт настоящий коллайдер.
+        """
+
+        view = self.view(index)
+        trigger = view.get("trigger")
+        if isinstance(trigger, dict):
+            return self._polygon_points(trigger.get("polygon"))
+        visual = view.get("visual")
+        if not isinstance(visual, dict):
+            return None
+        transform = view.get("transform")
+        if isinstance(transform, dict) and "polygon" in transform:
+            return self._polygon_points(transform.get("polygon"))
+        return tuple((float(x), float(y)) for x, y in _DEFAULT_POLYGON)
+
+    @staticmethod
+    def _polygon_points(points):
+        if not isinstance(points, (list, tuple)) or len(points) < 3:
+            return None
+        try:
+            return tuple((float(point[0]), float(point[1])) for point in points)
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    def set_polygon(self, index: int, points, *, snapshot=True) -> bool:
+        """Заменяет контур, проверяя выпуклость до записи в документ."""
+
+        path = self.polygon_path(index)
+        if path is None:
+            return False
+        vertices = validate_convex_polygon(points)
+        if snapshot:
+            self.begin_edit()
+        _set_path(
+            self.entry(index),
+            path,
+            [[x, y] for x, y in vertices],
+        )
+        self._touch(index=index)
+        return True
+
+    def set_polygon_vertex(
+        self, index: int, vertex: int, x, y, *, snapshot=True
+    ) -> bool:
+        polygon = self.polygon(index)
+        if polygon is None:
+            return False
+        if not 0 <= int(vertex) < len(polygon):
+            raise IndexError("Вершина контура вне диапазона")
+        points = [list(point) for point in polygon]
+        points[int(vertex)] = [float(x), float(y)]
+        return self.set_polygon(index, points, snapshot=snapshot)
+
+    def insert_polygon_vertex(
+        self, index: int, after: int, x, y, *, snapshot=True
+    ) -> bool:
+        polygon = self.polygon(index)
+        if polygon is None:
+            return False
+        count = len(polygon)
+        if not 0 <= int(after) < count:
+            raise IndexError("Ребро контура вне диапазона")
+        points = [list(point) for point in polygon]
+        points.insert(int(after) + 1, [float(x), float(y)])
+        return self.set_polygon(index, points, snapshot=snapshot)
+
+    def delete_polygon_vertex(
+        self, index: int, vertex: int, *, snapshot=True
+    ) -> bool:
+        polygon = self.polygon(index)
+        if polygon is None:
+            return False
+        if len(polygon) <= 3:
+            raise ValueError("У контура должно остаться не меньше трёх вершин")
+        if not 0 <= int(vertex) < len(polygon):
+            raise IndexError("Вершина контура вне диапазона")
+        points = [list(point) for point in polygon]
+        points.pop(int(vertex))
+        return self.set_polygon(index, points, snapshot=snapshot)
+
+    def world_to_local(self, index: int, x, y):
+        """Переводит мировую точку в локальные координаты контура."""
+
+        view = self.view(index)
+        trigger = view.get("trigger")
+        if isinstance(trigger, dict):
+            position = trigger.get("position", [0, 0])
+            rotation = trigger.get("rotation", 0)
+            scale = trigger.get("scale", 1)
+        else:
+            visual = view.get("visual")
+            if not isinstance(visual, dict):
+                return None
+            position = visual.get("position") or [0, 0]
+            rotation = visual.get("rotation", 0) or 0
+            scale = visual.get("scale", 1) or 1
+        try:
+            origin_x, origin_y = float(position[0]), float(position[1])
+            angle = math.radians(float(rotation))
+            factor = float(scale)
+            world_x, world_y = float(x), float(y)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if abs(factor) <= 1e-9:
+            return None
+        delta_x, delta_y = world_x - origin_x, world_y - origin_y
+        cosine, sine = math.cos(angle), math.sin(angle)
+        return (
+            (delta_x * cosine + delta_y * sine) / factor,
+            (-delta_x * sine + delta_y * cosine) / factor,
         )
 
     def geometry(self, index: int):
