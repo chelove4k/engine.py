@@ -1315,13 +1315,55 @@ class EditorDocument:
         except (TypeError, ValueError, IndexError):
             return None
 
+    @staticmethod
+    def _editable_polygon_points(points):
+        """Проверяет структуру вершин, не требуя выпуклости."""
+
+        if not isinstance(points, (list, tuple)) or len(points) < 3:
+            raise ValueError("В контуре должно быть не меньше трёх вершин")
+        vertices = []
+        for position, point in enumerate(points):
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise ValueError(
+                    f"Вершина {position + 1} должна быть парой [x, y]"
+                )
+            try:
+                x, y = float(point[0]), float(point[1])
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Вершина {position + 1} должна содержать числа"
+                ) from error
+            if not math.isfinite(x) or not math.isfinite(y):
+                raise ValueError(
+                    f"Вершина {position + 1} должна содержать конечные числа"
+                )
+            vertices.append((x, y))
+        return tuple(vertices)
+
+    def polygon_problem(self, index: int):
+        """Возвращает текст ошибки контура или ``None``, если он корректен."""
+
+        polygon = self.polygon(index)
+        if polygon is None:
+            return None
+        try:
+            validate_convex_polygon(polygon)
+        except (TypeError, ValueError) as error:
+            return str(error)
+        return None
+
     def set_polygon(self, index: int, points, *, snapshot=True) -> bool:
-        """Заменяет контур, проверяя выпуклость до записи в документ."""
+        """Заменяет контур, не мешая промежуточным невыпуклым формам.
+
+        Структура вершин проверяется, а выпуклость — нет: редактор разрешает
+        свободно двигать точки, а `polygon_problem()` показывает ошибку в
+        строке состояния.  Проверка сцены перед сохранением остаётся строгой.
+        """
 
         path = self.polygon_path(index)
         if path is None:
             return False
-        vertices = validate_convex_polygon(points)
+        vertices = self._editable_polygon_points(points)
         if snapshot:
             self.begin_edit()
         _set_path(

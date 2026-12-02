@@ -102,6 +102,7 @@ SHORTCUTS = [
     ("Стрелки", "сдвинуть на 1, Shift — на 10"),
     ("Вершины контура", "тянуть — изменить; Ctrl+клик по ребру — добавить"),
     ("Alt + клик по вершине", "удалить вершину контура"),
+    ("Невыпуклый контур", "двигать можно, но внизу появится ошибка"),
     ("Delete", "удалить выделенные объекты"),
     ("Ctrl + D", "дублировать"),
     ("Ctrl + Z / Ctrl + Shift + Z", "отмена / повтор"),
@@ -867,8 +868,9 @@ class SceneEditor(arcade.Window):
         if local is None:
             return
         try:
-            # Первая удачная правка создаёт точку отмены; неудачная
-            # (невыпуклый контур) не должна оставлять пустой шаг в истории.
+            # Первая правка создаёт точку отмены; ошибка структуры не
+            # должна оставлять пустой шаг в истории. Невыпуклая форма
+            # разрешена и просто подсвечивается в строке состояния.
             self.doc.set_polygon_vertex(
                 index,
                 drag["vertex"],
@@ -2283,17 +2285,32 @@ class SceneEditor(arcade.Window):
                 anchor_x="center", anchor_y="bottom", bold=True,
             )
 
+    def _status_message(self):
+        fresh = (
+            bool(self._status_text)
+            and time.monotonic() <= self._status_until
+        )
+        # Свежая ошибка (например, сохранение не прошло) важнее подсказки
+        # о контуре; после её показа снова возвращается ошибка контура.
+        if fresh and self._status_color == COL_ERROR:
+            return self._status_text, self._status_color
+        index = self._single_selection()
+        if index is not None:
+            problem = self.doc.polygon_problem(index)
+            if problem:
+                return f"Контур: {problem}", COL_ERROR
+        if fresh:
+            return self._status_text, self._status_color
+        if self._status_text and self._status_color in (COL_ERROR, COL_OK):
+            return self._status_text, self._status_color
+        return (
+            "ЛКМ — выбрать · СКМ — камера · колесо — масштаб · F1 — справка",
+            COL_MUTED,
+        )
+
     def _draw_status(self):
         width = self.width
-        if self._status_text and (
-            time.monotonic() <= self._status_until
-            or self._status_color in (COL_ERROR, COL_OK)
-        ):
-            text = self._status_text
-            color = self._status_color
-        else:
-            text = "ЛКМ — выбрать · СКМ — камера · колесо — масштаб · F1 — справка"
-            color = COL_MUTED
+        text, color = self._status_message()
         self.text(self._truncate(text, width - 320, 11), 12, STATUS_H / 2, color, 11, anchor_y="center")
 
         world_x, world_y = self.screen_to_world(*self._mouse)
@@ -4914,6 +4931,23 @@ def _run_self_test(window):
                 "Alt+клик не удалил вершину контура",
             )
             document.undo()
+
+    # Невыпуклый контур разрешён при правке, но ошибка видна внизу.
+    polygon = document.polygon(index)
+    if polygon is not None:
+        document.set_polygon(
+            index, [[-16, -16], [16, -16], [-16, 16], [16, 16]]
+        )
+        check(
+            document.polygon_problem(index) is not None,
+            "невыпуклый контур не помечен ошибкой",
+        )
+        status_text, status_color = window._status_message()
+        check(
+            "Контур" in status_text and status_color == COL_ERROR,
+            "ошибка контура не попала в строку состояния",
+        )
+        document.undo()
 
     # Инспектор: правка поля «Имя» через буфер ввода.
     rows = window._inspector_fields(index)

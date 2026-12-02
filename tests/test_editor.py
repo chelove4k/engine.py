@@ -696,18 +696,20 @@ class EditorDocumentTests(EditorTestCase):
 
         polygon = document.polygon(0)
         self.assertEqual(len(polygon), 4)
+        self.assertIsNone(document.polygon_problem(0))
         self.assertNotIn("transform", document.entry(0))
 
         self.assertTrue(document.set_polygon_vertex(0, 0, -20, -20))
 
         self.assertIn("transform", document.entry(0))
         self.assertEqual(len(document.polygon(0)), 4)
+        self.assertIsNone(document.polygon_problem(0))
         validate_object_data(document.view(0))
 
         document.undo()
         self.assertNotIn("transform", document.entry(0))
 
-    def test_nonconvex_contour_edit_leaves_document_untouched(self):
+    def test_nonconvex_contour_edit_is_allowed_with_problem(self):
         document = self.load_scene([
             {
                 "object_type": "static_object",
@@ -722,13 +724,37 @@ class EditorDocumentTests(EditorTestCase):
             },
         ])
         before = document.polygon(0)
-        undo_before = len(document.undo_stack)
+        self.assertIsNone(document.polygon_problem(0))
 
-        with self.assertRaisesRegex(ValueError, "выпукл"):
-            document.set_polygon_vertex(0, 0, 100, 0)
+        self.assertTrue(document.set_polygon_vertex(0, 0, 100, 0))
 
+        self.assertNotEqual(document.polygon(0), before)
+        self.assertIn("выпукл", document.polygon_problem(0))
+        self.assertTrue(document.validate())
+
+        document.undo()
         self.assertEqual(document.polygon(0), before)
-        self.assertEqual(len(document.undo_stack), undo_before)
+        self.assertIsNone(document.polygon_problem(0))
+
+    def test_polygon_editing_still_rejects_broken_structure(self):
+        document = self.load_scene([
+            {
+                "object_type": "static_object",
+                "id": {"name": "wall", "class": "Wall", "type": "static_object"},
+                "visual": {
+                    "sprite": "None", "position": [0, 0], "scale": 1,
+                    "rotation": 0, "alpha": 1,
+                },
+                "transform": {
+                    "polygon": [[-10, -10], [10, -10], [10, 10], [-10, 10]]
+                },
+            },
+        ])
+
+        with self.assertRaisesRegex(ValueError, "трёх вершин"):
+            document.set_polygon(0, [[-10, -10], [10, -10]])
+        with self.assertRaisesRegex(ValueError, "парой"):
+            document.set_polygon(0, [[-10, -10], [10, -10], [10, 10, 20]])
 
     def test_insert_and_delete_contour_vertices(self):
         document = self.load_scene([
