@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Python 3.13" src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white">
   <img alt="Arcade 3.x" src="https://img.shields.io/badge/Arcade-3.x-1f6feb">
 </p>
 
@@ -63,7 +63,7 @@
 
 ### Требования
 
-- Python 3.10+ (проверено на 3.13);
+- Строго Python 3.13;
 - Arcade 3.x и Pyglet 2.x — ставятся из `requirements.txt`;
 - для клиента нужен OpenGL-контекст, сервер работает без окна.
 
